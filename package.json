@@ -1,0 +1,19 @@
+{
+  "name": "agy-showdoc-plugin",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "ShowDoc MCP Server and MCP App Workbench plugin for Antigravity",
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
+    "start": "node src/server.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.7.5",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

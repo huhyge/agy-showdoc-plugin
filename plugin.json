@@ -1,0 +1,12 @@
+{
+  "name": "showdoc",
+  "displayName": "ShowDoc",
+  "version": "1.1.0",
+  "description": "Connect to ShowDoc via MCP Server and interactive side-pane/global Workbench UI with Windows DPAPI-encrypted auth: list projects, browse catalogs, search pages, read Markdown API docs, and manage account/Cookie/project-password authorization.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "读取 ShowDoc 接口文档 https://showdoc.example.com/web/#/1/100",
+    "打开 ShowDoc 侧边栏工作台浏览项目接口目录",
+    "在 ShowDoc 指定项目中搜索相关接口文档"
+  ]
+}

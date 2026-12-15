@@ -1,0 +1,31 @@
+{
+  "mcpServers": {
+    "showdoc": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/server.mjs",
+        "--data-dir=${PLUGIN_DATA}"
+      ],
+      "tools": {
+        "showdoc_open_panel": {
+          "eager": true
+        },
+        "showdoc_connection_status": {
+          "eager": true
+        },
+        "showdoc_list_items": {
+          "eager": true
+        },
+        "showdoc_get_page": {
+          "eager": true
+        },
+        "showdoc_get_catalog": {
+          "eager": true
+        },
+        "showdoc_search": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

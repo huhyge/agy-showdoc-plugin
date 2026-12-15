@@ -1,0 +1,28 @@
+---
+name: showdoc
+description: >-
+  Read and browse ShowDoc API documentation through the ShowDoc MCP server and interactive side-pane/global Workbench UI with Windows DPAPI-encrypted auth: fetch Markdown pages by URL or pageId, browse project catalogs, search docs, and manage account/Cookie/project-password authorization.
+---
+
+# ShowDoc Plugin Skill
+
+Use the `showdoc` MCP server tools whenever the user shares a ShowDoc URL (such as `https://showdoc.example.com/web/#/1/100`), asks to look up API docs, or wants to browse/manage ShowDoc authentication.
+
+## Primary MCP Tools
+
+- `showdoc_connection_status`: Check site URL, DPAPI-encrypted auth status, and current signed-in user (never exposes secrets).
+- `showdoc_get_page`: Fetch full Markdown content of a ShowDoc page by full URL (`https://showdoc.example.com/web/#/1/100`) or numeric `pageId`.
+- `showdoc_get_catalog`: Fetch the directory tree and flattened page list for a project (`itemId` or URL, optional `keyword`).
+- `showdoc_search`: Search pages within a project by `keyword`.
+- `showdoc_list_items`: List all accessible ShowDoc projects for the signed-in account.
+- `showdoc_open_panel`: Open the interactive **ShowDoc** Workbench UI in the side pane (`aux_pane`), left sidebar (`global`), or inline. Supports optional `{ view: "docs" | "settings", url, itemId, pageId, keyword }`.
+
+## Authentication & Project Unlock Workflow
+
+1. Call `showdoc_connection_status` (or directly call `showdoc_get_page` — account `cookie_token` auto-refreshes if expired).
+2. If not authenticated (`connected: false`) or a project requires a separate access password (`10307` / `10103`), call `showdoc_open_panel` with `view: "settings"` (or pass `itemId` / `url`) so the user can sign in with **账号密码**、**项目密码+验证码** 或 **浏览器 Cookie** directly inside the isolated MCP App UI (`visibility: ["app"]`).
+3. Never ask the user to paste ShowDoc passwords or cookies into chat, and never write secrets into project repositories.
+
+## Terminal Fallback CLI
+
+For shell automation outside MCP tool calls, `node bin/showdoc-cli.mjs <status|login|items|page <url|pageId>|catalog <url|itemId>|search <url|itemId> <keyword>>` inside the plugin directory reuses the exact same DPAPI-encrypted `${PLUGIN_DATA}\config.json`.
