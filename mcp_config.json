@@ -3,7 +3,7 @@
     "showdoc": {
       "command": "node",
       "args": [
-        "${PLUGIN_ROOT}/src/server.mjs",
+        "${PLUGIN_ROOT}/dist/server.mjs",
         "--data-dir=${PLUGIN_DATA}"
       ],
       "tools": {

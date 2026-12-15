@@ -18,18 +18,36 @@ An [Antigravity](https://antigravity.google) plugin that integrates **ShowDoc** 
 
 Requires **Node.js `>= 18`** and **Antigravity**.
 
-### 1. Clone & Install
+### Option 1: One-Line Prebuilt Release Install (Recommended, Zero `npm install`)
+
+Every version bump triggers GitHub Actions to publish a self-contained bundle (`dist/server.mjs` + `dist/app.html` with all dependencies bundled).
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/huhyge/agy-showdoc-plugin/main/scripts/install.ps1 | iex
+```
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/huhyge/agy-showdoc-plugin/main/scripts/install.sh | bash
+```
+
+Or download `agy-showdoc-plugin.zip` directly from [GitHub Releases](https://github.com/huhyge/agy-showdoc-plugin/releases/latest) and extract it to `~/.gemini/config/plugins/showdoc`.
+
+When a new Release is published, the **ShowDoc** workbench top bar automatically notifies you and offers one-click in-place upgrade (preserving your DPAPI-encrypted credentials in `${PLUGIN_DATA}`).
+
+### Option 2: Source Clone (For Development)
 
 ```bash
 git clone https://github.com/huhyge/agy-showdoc-plugin.git
 cd agy-showdoc-plugin
-npm install
-npm run build:ui
+npm ci
+npm run build
 ```
 
-### 2. Mount into Antigravity Global Plugins Directory
-
-**Windows (PowerShell — no admin required):**
+**Mount into Antigravity Global Plugins Directory (Windows PowerShell):**
 
 ```powershell
 New-Item -ItemType Junction -Path "$HOME\.gemini\config\plugins\showdoc" -Target "E:\Projects\agy-showdoc-plugin"
@@ -46,14 +64,14 @@ Open Antigravity, open **ShowDoc** from the left sidebar or side-pane `+` menu (
 ## Development & Hot Reload
 
 ```bash
-# Bundle frontend TypeScript + styles into single-file dist/app.html
-npm run build:ui
+# Bundle frontend (dist/app.html) and zero-dependency MCP server (dist/server.mjs)
+npm run build
 
 # Inspect MCP server & UI bundle via stdio
-node src/server.mjs --data-dir=./.local-data
+node dist/server.mjs --data-dir=./.local-data
 ```
 
-After editing `src/app.ts`, `scripts/build-ui.mjs`, or `src/server.mjs`, run `npm run build:ui` and refresh `showdoc_showdoc` from Antigravity's **MCP Servers** settings without restarting the app.
+After editing `src/app.ts`, `scripts/build-ui.mjs`, or `src/server.mjs`, run `npm run build` and refresh `showdoc_showdoc` from Antigravity's **MCP Servers** settings without restarting the app. Bump `version` in both `plugin.json` and `package.json` and push to `main` to trigger an automated GitHub Release.
 
 ## Security Notes
 

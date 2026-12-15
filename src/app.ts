@@ -89,11 +89,26 @@ interface PanelState {
   selectedPage: ShowDocPageDetail | null;
   keyword: string;
   itemPasswordRequired?: boolean;
+  pluginVersion?: string;
+  updateInfo?: {
+    ok?: boolean;
+    repoSlug?: string;
+    currentVersion?: string;
+    latestVersion?: string;
+    tagName?: string;
+    hasUpdate?: boolean;
+    downloadUrl?: string;
+    releaseUrl?: string;
+    releaseNotes?: string;
+    isGitRepo?: boolean;
+    checkedAt?: number;
+    error?: string;
+  } | null;
   error?: string;
   message?: string;
 }
 
-const app = new App({ name: 'ShowDoc Workbench', version: '1.1.0' }, {});
+const app = new App({ name: 'ShowDoc Workbench', version: '1.2.0' }, {});
 
 let state: PanelState = {
   connected: false,
@@ -128,6 +143,11 @@ let collapsedCats = new Set<string>();
 let canMessage = false;
 let canUpdateContext = false;
 let canOpenLinks = false;
+let updateDismissed = false;
+let checkingUpdate = false;
+let applyingUpdate = false;
+let updateAppliedVersion = '';
+let updateCheckStarted = false;
 
 const root = document.getElementById('app')!;
 
@@ -301,6 +321,82 @@ function renderMarkdown(md: string): string {
   }
 
   return out.join('\n');
+}
+
+async function checkPluginUpdate(force = false) {
+  if (!force && updateCheckStarted) return;
+  updateCheckStarted = true;
+  if (force) {
+    checkingUpdate = true;
+    render();
+  }
+  try {
+    const sc = await callTool('showdoc_app_check_update', { force });
+    if (sc.updateInfo) {
+      state.updateInfo = sc.updateInfo as PanelState['updateInfo'];
+      if (force) {
+        const u = state.updateInfo;
+        if (u?.hasUpdate) {
+          updateDismissed = false;
+          showToast(`发现新版本 v${u.latestVersion}（当前 v${state.pluginVersion || '1.2.0'}）`, 'info');
+        } else if (u?.ok === false) {
+          showToast(`检查更新失败: ${u.error || '网络异常'}`, 'err');
+        } else {
+          showToast(`当前已是最新版本 v${state.pluginVersion || '1.2.0'}`, 'ok');
+        }
+      }
+    }
+  } catch (err) {
+    if (force) showToast(err instanceof Error ? err.message : String(err), 'err');
+  } finally {
+    checkingUpdate = false;
+    render();
+  }
+}
+
+async function applyPluginUpdate() {
+  if (!state.updateInfo?.downloadUrl || applyingUpdate) return;
+  applyingUpdate = true;
+  render();
+  try {
+    const sc = await callTool('showdoc_app_apply_update', {
+      downloadUrl: state.updateInfo.downloadUrl,
+    });
+    updateAppliedVersion = String(sc.updatedVersion || state.updateInfo.latestVersion || '');
+    if (sc.updateInfo) state.updateInfo = sc.updateInfo as PanelState['updateInfo'];
+    showToast(`已更新至 v${updateAppliedVersion}，请在 MCP Servers 中刷新 showdoc 服务或重启生效`, 'ok');
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), 'err');
+  } finally {
+    applyingUpdate = false;
+    render();
+  }
+}
+
+function renderUpdateBanner(): string {
+  if (updateAppliedVersion) {
+    return `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 14px;background:var(--ok-bg);color:var(--ok-fg);border-bottom:1px solid var(--bd-1);font-size:12px;">
+        <span>✅ 插件已更新至 <strong>v${esc(updateAppliedVersion)}</strong>，请在 Antigravity 的 <strong>MCP Servers</strong> 刷新 <code>showdoc</code> 服务或重启应用生效。</span>
+        <button type="button" class="btn btn-secondary" id="btn-dismiss-update">关闭</button>
+      </div>
+    `;
+  }
+  const u = state.updateInfo;
+  if (!u?.hasUpdate || updateDismissed) return '';
+  return `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 14px;background:var(--info-bg);color:var(--info-fg);border-bottom:1px solid var(--bd-1);font-size:12px;">
+      <span>
+        🆕 发现新版本 <strong>v${esc(u.latestVersion)}</strong>（当前 v${esc(u.currentVersion || state.pluginVersion || '1.2.0')}）
+        ${u.isGitRepo ? ' · 当前为 Git 源码挂载，请在仓库目录执行 <code>git pull && npm run build</code>' : ''}
+      </span>
+      <div class="btn-row" style="flex-shrink:0;">
+        ${!u.isGitRepo && u.downloadUrl ? `<button type="button" class="btn btn-primary" id="btn-apply-update" ${applyingUpdate ? 'disabled' : ''}>${applyingUpdate ? '更新中...' : '立即更新'}</button>` : ''}
+        ${u.releaseUrl ? `<button type="button" class="btn btn-secondary" id="btn-open-release" data-release-url="${esc(u.releaseUrl)}">查看更新</button>` : ''}
+        <button type="button" class="btn btn-secondary" id="btn-dismiss-update">稍后</button>
+      </div>
+    </div>
+  `;
 }
 
 function applyIncomingState(next: Partial<PanelState> | undefined) {
@@ -608,6 +704,8 @@ function renderSettingsView(): string {
         </div>
         <div class="btn-row">
           <button type="button" class="btn btn-secondary" id="btn-test-conn">刷新并测试连接</button>
+          <button type="button" class="btn btn-secondary" id="btn-check-update" ${checkingUpdate ? 'disabled' : ''}>${checkingUpdate ? '检查中...' : `检查更新 (v${esc(state.pluginVersion || '1.2.0')})`}</button>
+          ${state.updateInfo?.hasUpdate && !state.updateInfo.isGitRepo && state.updateInfo.downloadUrl ? `<button type="button" class="btn btn-primary" id="btn-settings-apply-update" ${applyingUpdate ? 'disabled' : ''}>${applyingUpdate ? '更新中...' : `更新到 v${esc(state.updateInfo.latestVersion)}`}</button>` : ''}
           ${
             cfg.hasSecret || cfg.hasSessionCookie
               ? '<button type="button" class="btn btn-danger" id="btn-logout">清除本地授权</button>'
@@ -721,7 +819,7 @@ function render() {
           <button type="button" class="nav-tab ${state.view === 'settings' ? 'active' : ''}" data-view="settings">授权设置</button>
         </nav>
       </header>
-
+      ${renderUpdateBanner()}
       <div id="toast-slot"></div>
 
       <div class="main-body">
@@ -849,6 +947,22 @@ function bindEvents() {
   document.getElementById('btn-test-conn')?.addEventListener('click', () => {
     bootstrap({ view: 'settings' });
   });
+  document.getElementById('btn-check-update')?.addEventListener('click', () => checkPluginUpdate(true));
+  document.getElementById('btn-apply-update')?.addEventListener('click', () => applyPluginUpdate());
+  document.getElementById('btn-settings-apply-update')?.addEventListener('click', () => applyPluginUpdate());
+  document.getElementById('btn-dismiss-update')?.addEventListener('click', () => {
+    updateDismissed = true;
+    updateAppliedVersion = '';
+    render();
+  });
+  document.getElementById('btn-open-release')?.addEventListener('click', (e) => {
+    const url = (e.currentTarget as HTMLElement).dataset.releaseUrl;
+    if (url && canOpenLinks) {
+      app.openLink({ url }).catch(() => {});
+    } else if (url) {
+      window.open(url, '_blank');
+    }
+  });
 
   document.getElementById('btn-logout')?.addEventListener('click', async () => {
     try {
@@ -974,6 +1088,7 @@ async function init() {
     if (loading) {
       bootstrap({});
     }
+    checkPluginUpdate(false);
   }, 180);
 }
 

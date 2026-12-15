@@ -1,0 +1,118 @@
+name: Build and Release Plugin
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    env:
+      REPO_NAME: agy-showdoc-plugin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build bundled plugin artifacts
+        run: npm run build
+
+      - name: Verify bundled MCP server
+        run: |
+          node --check dist/server.mjs
+          test -f dist/app.html
+          test -f plugin.json
+          test -f mcp_config.json
+
+      - name: Read and validate version
+        id: meta
+        run: |
+          PLUGIN_VER=$(node -e "console.log(require('./plugin.json').version || '')")
+          PKG_VER=$(node -e "console.log(require('./package.json').version || '')")
+          if [ -z "$PLUGIN_VER" ] || [ "$PLUGIN_VER" != "$PKG_VER" ]; then
+            echo "Version mismatch: plugin.json=$PLUGIN_VER vs package.json=$PKG_VER"
+            exit 1
+          fi
+          echo "version=$PLUGIN_VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$PLUGIN_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Package zero-dependency plugin archive
+        run: |
+          STAGE_DIR=$(mktemp -d)
+          PKG_DIR="$STAGE_DIR/pkg"
+          mkdir -p "$PKG_DIR"
+          cp plugin.json mcp_config.json README.md "$PKG_DIR/"
+          cp -r assets rules skills dist "$PKG_DIR/"
+          if [ -d bin ]; then
+            cp -r bin "$PKG_DIR/"
+          fi
+          if [ -d src ]; then
+            mkdir -p "$PKG_DIR/src"
+            cp src/*.mjs "$PKG_DIR/src/" || true
+          fi
+          node -e "
+            const fs = require('fs');
+            fs.writeFileSync('$PKG_DIR/version.json', JSON.stringify({
+              name: '${{ env.REPO_NAME }}',
+              version: '${{ steps.meta.outputs.version }}',
+              tag: '${{ steps.meta.outputs.tag }}',
+              commit: '${{ github.sha }}',
+              builtAt: new Date().toISOString()
+            }, null, 2));
+          "
+          mkdir -p release-assets
+          (cd "$PKG_DIR" && zip -qr "$GITHUB_WORKSPACE/release-assets/${{ env.REPO_NAME }}-${{ steps.meta.outputs.tag }}.zip" .)
+          cp "release-assets/${{ env.REPO_NAME }}-${{ steps.meta.outputs.tag }}.zip" "release-assets/${{ env.REPO_NAME }}.zip"
+          cp "$PKG_DIR/version.json" "release-assets/version.json"
+
+      - name: Upload CI build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.REPO_NAME }}-${{ steps.meta.outputs.tag }}
+          path: release-assets/*
+
+      - name: Check if tag release already exists
+        id: check_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ steps.meta.outputs.tag }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish formal GitHub Release for new version
+        if: steps.check_release.outputs.exists == 'false' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if ! git rev-parse "$TAG" >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "Release $TAG"
+            git push origin "$TAG"
+          fi
+          gh release create "$TAG" \
+            "release-assets/${{ env.REPO_NAME }}-${TAG}.zip" \
+            "release-assets/${{ env.REPO_NAME }}.zip" \
+            "release-assets/version.json" \
+            --title "${{ env.REPO_NAME }} ${TAG}" \
+            --generate-notes

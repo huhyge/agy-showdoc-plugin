@@ -6,6 +6,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { ShowDocClient, parseShowdocRef } from './showdoc-client.mjs';
 import { DEFAULT_SITE_URL, ShowDocStore, resolveDataDir } from './store.mjs';
+import { PluginUpdater } from './updater.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,6 +15,7 @@ const APP_URI = 'ui://showdoc/app.html';
 
 const dataDir = resolveDataDir();
 const store = new ShowDocStore(dataDir);
+const updater = new PluginUpdater({ pluginRoot: PLUGIN_ROOT, dataDir, defaultRepo: 'huhyge/agy-showdoc-plugin' });
 
 function createClient(overrideSiteUrl = '') {
   const creds = store.getCredentials();
@@ -65,6 +67,8 @@ async function buildPanelState({ view = 'docs', url = '', itemId = '', pageId = 
       needsAuth: true,
       view: 'settings',
       defaultSiteUrl: DEFAULT_SITE_URL,
+      pluginVersion: updater.getCurrentVersion(),
+      updateInfo: updater.getCachedUpdateInfo(),
       publicConfig,
       preferences,
       viewer: null,
@@ -158,6 +162,8 @@ async function buildPanelState({ view = 'docs', url = '', itemId = '', pageId = 
     needsAuth: !connected && !selectedPage && !catalog,
     view: !connected && !selectedPage && !catalog ? 'settings' : (view === 'settings' ? 'settings' : 'docs'),
     defaultSiteUrl: DEFAULT_SITE_URL,
+    pluginVersion: updater.getCurrentVersion(),
+    updateInfo: updater.getCachedUpdateInfo(),
     publicConfig: store.getPublicConfig(),
     preferences: store.getPreferences(),
     viewer,
@@ -172,7 +178,7 @@ async function buildPanelState({ view = 'docs', url = '', itemId = '', pageId = 
 }
 
 const server = new McpServer(
-  { name: 'showdoc', version: '1.1.0' },
+  { name: 'showdoc', version: updater.getCurrentVersion() },
   { capabilities: { tools: {}, resources: {} } }
 );
 
@@ -581,6 +587,46 @@ server.registerTool(
       store.clearCredentials();
       const state = await buildPanelState({ view: 'settings' });
       return okResult('logged_out', { ...state, message: '已清除本地保存的 ShowDoc 授权信息。' });
+    } catch (err) {
+      return errResult(err);
+    }
+  }
+);
+
+server.registerTool(
+  'showdoc_app_check_update',
+  {
+    title: 'Check ShowDoc Plugin Updates',
+    description: 'Check GitHub Releases for a newer version of agy-showdoc-plugin.',
+    inputSchema: {
+      force: z.boolean().optional().default(false),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ force = false } = {}) => {
+    try {
+      const updateInfo = await updater.checkForUpdate({ force: Boolean(force) });
+      return okResult('checked', { ok: true, updateInfo });
+    } catch (err) {
+      return errResult(err);
+    }
+  }
+);
+
+server.registerTool(
+  'showdoc_app_apply_update',
+  {
+    title: 'Apply ShowDoc Plugin Update',
+    description: 'Download and extract the latest GitHub Release bundle into PLUGIN_ROOT.',
+    inputSchema: {
+      downloadUrl: z.string().optional().default(''),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ downloadUrl = '' } = {}) => {
+    try {
+      const res = await updater.applyUpdate({ downloadUrl });
+      return okResult(`已更新至 v${res.updatedVersion}`, res);
     } catch (err) {
       return errResult(err);
     }

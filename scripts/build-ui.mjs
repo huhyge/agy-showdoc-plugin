@@ -238,6 +238,21 @@ async function build() {
   const outPath = path.join(distDir, 'app.html');
   fs.writeFileSync(outPath, html, 'utf8');
   console.log(`Built ${outPath} (${html.length} bytes)`);
+
+  await esbuild.build({
+    entryPoints: [path.join(ROOT, 'src', 'server.mjs')],
+    bundle: true,
+    outfile: path.join(distDir, 'server.mjs'),
+    format: 'esm',
+    platform: 'node',
+    target: ['node18'],
+    minify: true,
+    banner: {
+      js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);",
+    },
+  });
+  const srvSize = fs.statSync(path.join(distDir, 'server.mjs')).size;
+  console.log(`Built dist/server.mjs (${srvSize} bytes)`);
 }
 
 build().catch((err) => {
