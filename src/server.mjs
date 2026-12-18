@@ -364,9 +364,13 @@ server.registerTool(
       }
       const client = createClient(ref.siteUrl);
       const catalog = await client.getItemCatalog(itemId, keyword);
+      const dirLines = (catalog.catalogs || []).length
+        ? ['目录列表:', ...catalog.catalogs.map((d) => `  - [catId=${d.catId}] ${d.path}`), '文档列表:']
+        : [];
       const lines = [
-        `项目: ${catalog.itemName} (ID: ${catalog.itemId}, 共 ${catalog.pages.length} 篇${keyword ? `，关键词: ${keyword}` : ''})`,
-        ...catalog.pages.slice(0, 200).map((p) => `- [${p.pageId}] ${p.path ? `${p.path} / ` : ''}${p.title}`),
+        `项目: ${catalog.itemName} (ID: ${catalog.itemId}, 共 ${(catalog.catalogs || []).length} 个目录, ${catalog.pages.length} 篇文档${keyword ? `，关键词: ${keyword}` : ''})`,
+        ...dirLines,
+        ...catalog.pages.slice(0, 200).map((p) => `- [pageId=${p.pageId}, catId=${p.catId || '0'}] ${p.path ? `${p.path} / ` : ''}${p.title}`),
       ];
       if (catalog.pages.length > 200) {
         lines.push(`... 其余 ${catalog.pages.length - 200} 篇已省略，请传入 keyword 进一步筛选`);
@@ -402,6 +406,103 @@ server.registerTool(
           catalog.pages.map((p) => `- [${p.pageId}] ${p.path ? `${p.path} / ` : ''}${p.title} (${catalog.url}/${p.pageId})`).join('\n')
         : `在项目「${catalog.itemName}」(#${catalog.itemId}) 中未找到匹配「${keyword}」的文档。`;
       return okResult(text, { ok: true, catalog, matches: catalog.pages });
+    } catch (err) {
+      return errResult(err);
+    }
+  }
+);
+
+server.registerTool(
+  'showdoc_save_page',
+  {
+    title: 'Create or Update ShowDoc Page',
+    description:
+      'Create a new Markdown API documentation page or update an existing page in ShowDoc. Only invoke when the user explicitly requests publishing or updating a ShowDoc document. Supports resolving target folders by catId or slash-separated catPath (e.g. "系统对接 / 产品系统对接"), preserves existing folder on page updates, and prevents accidental duplicate creation.',
+    inputSchema: {
+      itemIdOrUrl: z
+        .string()
+        .optional()
+        .default('')
+        .describe('ShowDoc project item_id (e.g. "1") or project/page URL. Required when creating a new page.'),
+      pageId: z
+        .string()
+        .optional()
+        .default('')
+        .describe('Existing numeric page_id (or full page URL) when updating an existing page; omit to create a new page.'),
+      title: z.string().min(1).describe('Document page title'),
+      content: z.string().min(1).describe('Full Markdown content to save (sent safely with URL encoding)'),
+      catId: z
+        .string()
+        .optional()
+        .default('')
+        .describe('Optional numeric catalog/folder cat_id ("0" for root; preserved automatically when updating an existing page)'),
+      catPath: z
+        .string()
+        .optional()
+        .default('')
+        .describe('Optional slash-separated directory path inside the project, e.g. "系统对接 / 产品系统对接"'),
+      createCatalogIfMissing: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe('Whether to automatically create missing directory levels in catPath'),
+      sNumber: z.string().optional().default('').describe('Optional sort order number'),
+      allowOverwriteByTitle: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe('When creating without pageId, overwrite if a page with the exact same title already exists in the target directory'),
+    },
+  },
+  async ({
+    itemIdOrUrl = '',
+    pageId = '',
+    title,
+    content,
+    catId = '',
+    catPath = '',
+    createCatalogIfMissing = false,
+    sNumber = '',
+    allowOverwriteByTitle = false,
+  }) => {
+    try {
+      const itemRef = itemIdOrUrl ? parseShowdocRef(itemIdOrUrl) : { siteUrl: '', itemId: '', pageId: '' };
+      const pageRef = pageId ? parseShowdocRef(pageId) : { siteUrl: '', itemId: '', pageId: '' };
+      const siteUrl = pageRef.siteUrl || itemRef.siteUrl || '';
+      const resolvedItemId =
+        itemRef.itemId ||
+        pageRef.itemId ||
+        (/^\d+$/.test(String(itemIdOrUrl || '').trim()) ? String(itemIdOrUrl).trim() : '');
+      const resolvedPageId =
+        pageRef.pageId ||
+        (!resolvedItemId && itemRef.pageId ? itemRef.pageId : '') ||
+        (/^\d+$/.test(String(pageId || '').trim()) ? String(pageId).trim() : '');
+
+      const client = createClient(siteUrl);
+      const res = await client.savePage({
+        itemId: resolvedItemId,
+        pageId: resolvedPageId,
+        title,
+        content,
+        catId,
+        catPath,
+        createCatalogIfMissing: Boolean(createCatalogIfMissing),
+        sNumber,
+        allowOverwriteByTitle: Boolean(allowOverwriteByTitle),
+      });
+
+      if (res.page?.pageId) {
+        store.recordRecentPage({
+          itemId: res.page.itemId || resolvedItemId,
+          pageId: res.page.pageId,
+          title: res.page.title || title,
+          url: res.page.url,
+        });
+      }
+
+      const verb = res.action === 'updated' ? '已更新' : '已新建';
+      const summary = `ShowDoc 文档${verb}：《${res.page.title}》\n- URL: ${res.page.url}\n- 项目 ID: ${res.page.itemId} | 目录 ID: ${res.page.catId || '0'}${res.catPath ? ` (${res.catPath})` : ''} | 页面 ID: ${res.page.pageId}`;
+      return okResult(summary, { ok: true, ...res });
     } catch (err) {
       return errResult(err);
     }

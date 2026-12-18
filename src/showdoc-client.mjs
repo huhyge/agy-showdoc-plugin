@@ -156,6 +156,7 @@ function flattenCatalogTree(tree) {
     for (const p of list || []) {
       pages.push({
         pageId: p.pageId,
+        catId: p.catId || '0',
         title: p.title,
         path: trail.join(' / '),
       });
@@ -171,6 +172,24 @@ function flattenCatalogTree(tree) {
   walkPages(tree?.pages, []);
   walkCatalogs(tree?.catalogs, []);
   return pages;
+}
+
+function flattenCatalogDirectories(tree) {
+  const dirs = [];
+  function walk(catalogs, trail, parentCatId) {
+    for (const cat of catalogs || []) {
+      const nextTrail = [...trail, cat.name].filter(Boolean);
+      dirs.push({
+        catId: cat.catId,
+        parentCatId: String(parentCatId || '0'),
+        name: cat.name,
+        path: nextTrail.join(' / '),
+      });
+      walk(cat.catalogs, nextTrail, cat.catId);
+    }
+  }
+  walk(tree?.catalogs, [], '0');
+  return dirs;
 }
 
 export class ShowDocClient {
@@ -347,6 +366,8 @@ export class ShowDocClient {
     return {
       pageId: String(data.page_id || pageId),
       itemId: String(data.item_id || ''),
+      catId: String(data.cat_id || '0'),
+      sNumber: data.s_number !== undefined && data.s_number !== null ? String(data.s_number) : '',
       title: decodeHtmlEntities(data.page_title || ''),
       author: data.author_username || '',
       updatedAt: data.addtime || '',
@@ -367,7 +388,181 @@ export class ShowDocClient {
       itemName: decodeHtmlEntities(data.item_name || '') || `项目 #${itemId}`,
       url: `${this.siteUrl}/web/#/${data.item_id || itemId}`,
       tree,
+      catalogs: flattenCatalogDirectories(tree),
       pages: flattenCatalogTree(tree),
+    };
+  }
+
+  async createCatalog({ itemId, catName, parentCatId = '0' }) {
+    const cleanName = String(catName || '').trim();
+    if (!cleanName) {
+      throw new Error('目录名称不能为空');
+    }
+    const data = await this.requestApi('/api/catalog/save', {
+      item_id: String(itemId),
+      cat_id: '0',
+      parent_cat_id: String(parentCatId || '0'),
+      cat_name: cleanName,
+    });
+    return data;
+  }
+
+  async resolveCatalogId({ itemId, catId = '', catPath = '', createCatalogIfMissing = false }) {
+    const explicitCatId = String(catId || '').trim();
+    if (explicitCatId) {
+      return { catId: explicitCatId, catPath: '' };
+    }
+    const segments = String(catPath || '')
+      .split('/')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (segments.length === 0) {
+      return { catId: '0', catPath: '' };
+    }
+
+    let catalog = await this.getItemCatalog(itemId);
+    let currentList = catalog.tree?.catalogs || [];
+    let currentCatId = '0';
+    const matchedNames = [];
+
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      let found = currentList.find((c) => c.name.trim() === seg);
+      if (!found) {
+        if (!createCatalogIfMissing) {
+          const existingPaths = (catalog.catalogs || []).map((d) => `[${d.catId}] ${d.path}`).join('；') || '（根目录无子目录）';
+          throw new Error(
+            `在项目 #${itemId} 中未找到目录「${seg}」（目标路径: ${segments.join(' / ')}）。现有目录：${existingPaths}。如需自动创建目录，请传 createCatalogIfMissing: true 或改传已有 catId。`
+          );
+        }
+        await this.createCatalog({ itemId, catName: seg, parentCatId: currentCatId });
+        catalog = await this.getItemCatalog(itemId);
+        // Re-walk from root up to i to get the freshly created node
+        let listCursor = catalog.tree?.catalogs || [];
+        let nodeCursor = null;
+        for (let j = 0; j <= i; j++) {
+          nodeCursor = listCursor.find((c) => c.name.trim() === segments[j]);
+          if (!nodeCursor) break;
+          listCursor = nodeCursor.catalogs || [];
+        }
+        if (!nodeCursor) {
+          throw new Error(`创建目录「${seg}」后未能解析到新目录 ID`);
+        }
+        found = nodeCursor;
+      }
+      currentCatId = String(found.catId);
+      matchedNames.push(found.name);
+      currentList = found.catalogs || [];
+    }
+
+    return {
+      catId: currentCatId,
+      catPath: matchedNames.join(' / '),
+    };
+  }
+
+  async savePage({
+    itemId = '',
+    pageId = '',
+    title,
+    content,
+    catId = '',
+    catPath = '',
+    createCatalogIfMissing = false,
+    sNumber = '',
+    allowOverwriteByTitle = false,
+  }) {
+    const cleanTitle = String(title || '').trim();
+    if (!cleanTitle) {
+      throw new Error('文档标题 (title) 不能为空');
+    }
+    const rawContent = String(content ?? '');
+    if (!rawContent.trim()) {
+      throw new Error('文档内容 (content) 不能为空');
+    }
+
+    let effectivePageId = String(pageId || '').trim();
+    if (effectivePageId === '0') effectivePageId = '';
+    let effectiveItemId = String(itemId || '').trim();
+    let effectiveCatId = String(catId || '').trim();
+    let effectiveSNumber = String(sNumber || '').trim();
+    const cleanCatPath = String(catPath || '').trim();
+
+    let isUpdate = Boolean(effectivePageId);
+    if (isUpdate) {
+      const existing = await this.getPageInfo(effectivePageId);
+      if (!effectiveItemId && existing.itemId) {
+        effectiveItemId = existing.itemId;
+      }
+      if (!effectiveCatId && !cleanCatPath) {
+        effectiveCatId = existing.catId || '0';
+      }
+      if (!effectiveSNumber && existing.sNumber) {
+        effectiveSNumber = existing.sNumber;
+      }
+    }
+
+    if (!effectiveItemId) {
+      throw new Error('新建文档时必须提供 itemId（项目 ID 或项目链接）');
+    }
+
+    let resolvedPath = '';
+    if (cleanCatPath || !effectiveCatId) {
+      const resolved = await this.resolveCatalogId({
+        itemId: effectiveItemId,
+        catId: effectiveCatId,
+        catPath: cleanCatPath,
+        createCatalogIfMissing,
+      });
+      effectiveCatId = resolved.catId || '0';
+      resolvedPath = resolved.catPath;
+    }
+
+    if (!isUpdate) {
+      const catalog = await this.getItemCatalog(effectiveItemId);
+      const duplicate = (catalog.pages || []).find(
+        (p) => String(p.catId || '0') === String(effectiveCatId || '0') && p.title.trim() === cleanTitle
+      );
+      if (duplicate) {
+        if (allowOverwriteByTitle) {
+          effectivePageId = duplicate.pageId;
+          isUpdate = true;
+        } else {
+          throw new Error(
+            `目标目录下已存在同名文档《${duplicate.title}》(pageId: ${duplicate.pageId}, URL: ${catalog.url}/${duplicate.pageId})。如需更新该文档，请传入 pageId="${duplicate.pageId}" 或设置 allowOverwriteByTitle=true。`
+          );
+        }
+      }
+    }
+
+    const form = {
+      page_id: effectivePageId || '0',
+      item_id: effectiveItemId,
+      cat_id: effectiveCatId || '0',
+      page_title: cleanTitle,
+      page_content: encodeURIComponent(rawContent),
+      is_urlencode: '1',
+    };
+    if (effectiveSNumber) {
+      form.s_number = effectiveSNumber;
+    }
+
+    const data = await this.requestApi('/api/page/save', form);
+    const savedPageId = String(data?.page_id || effectivePageId || '');
+    const page = savedPageId
+      ? await this.getPageInfo(savedPageId)
+      : {
+          pageId: '',
+          itemId: effectiveItemId,
+          catId: effectiveCatId || '0',
+          title: cleanTitle,
+          url: `${this.siteUrl}/web/#/${effectiveItemId}`,
+        };
+
+    return {
+      action: isUpdate ? 'updated' : 'created',
+      catPath: resolvedPath,
+      page,
     };
   }
 }
