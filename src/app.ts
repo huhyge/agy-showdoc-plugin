@@ -101,12 +101,38 @@ interface ServiceProfilePublic {
   envTargets: Record<string, ServiceEnvTargetPublic>;
 }
 
+interface BaseUrlPresetPublic {
+  id: string;
+  name: string;
+  envId: string;
+  baseUrl: string;
+}
+
+interface GatewayPrefixPresetPublic {
+  id: string;
+  name: string;
+  prefix: string;
+}
+
+interface AuthPresetPublic {
+  id: string;
+  name: string;
+  headerName: string;
+  hasValue: boolean;
+  valuePreview?: string;
+  remark?: string;
+}
+
 interface ApiPublicConfig {
   activeEnvId: string;
+  activeAuthPresetId?: string;
   hasDefaultAuthorization: boolean;
   defaultAuthorizationPreview?: string;
   timeoutMs: number;
   environments: ApiEnvironmentPublic[];
+  baseUrlPresets?: BaseUrlPresetPublic[];
+  gatewayPrefixPresets?: GatewayPrefixPresetPublic[];
+  authPresets?: AuthPresetPublic[];
   serviceProfiles: ServiceProfilePublic[];
   updatedAt?: string | null;
   configPath?: string;
@@ -145,6 +171,9 @@ interface ApiHistoryEntry {
   envName: string;
   envType: string;
   profileId: string;
+  overrideBaseUrl?: string;
+  overridePrefix?: string;
+  authPresetId?: string;
   method: string;
   urlOrPath: string;
   finalUrl: string;
@@ -229,6 +258,11 @@ interface RunnerDraft {
   urlOrPath: string;
   envId: string;
   profileId: string;
+  baseUrlSelection: string; // '' = auto, '__custom__', or exact baseUrl
+  customBaseUrl: string;
+  prefixSelection: string; // '__auto__', '__custom__', or exact prefix ('' for none)
+  customPrefix: string;
+  authPresetId: string; // '__auto__', '__none__', '__manual__', or preset.id
   showdocItemId: string;
   workspacePath: string;
   queryText: string;
@@ -241,7 +275,7 @@ interface RunnerDraft {
   sourceLabel: string;
 }
 
-const app = new App({ name: 'ShowDoc & API Workbench', version: '1.4.0' }, {});
+const app = new App({ name: 'ShowDoc & API Workbench', version: '1.5.0' }, {});
 
 let state: PanelState = {
   connected: false,
@@ -257,9 +291,13 @@ let state: PanelState = {
   },
   apiConfig: {
     activeEnvId: 'test',
+    activeAuthPresetId: '',
     hasDefaultAuthorization: false,
     timeoutMs: 20000,
     environments: [],
+    baseUrlPresets: [],
+    gatewayPrefixPresets: [],
+    authPresets: [],
     serviceProfiles: [],
   },
   apiHistory: [],
@@ -310,6 +348,11 @@ let runner: RunnerDraft = {
   urlOrPath: '',
   envId: 'test',
   profileId: '',
+  baseUrlSelection: '',
+  customBaseUrl: '',
+  prefixSelection: '__auto__',
+  customPrefix: '',
+  authPresetId: '__auto__',
   showdocItemId: '',
   workspacePath: '',
   queryText: '',
@@ -343,7 +386,20 @@ interface EnvDraftRow {
   clearCookie?: boolean;
   hasCookie: boolean;
 }
+interface AuthPresetDraftRow {
+  id: string;
+  name: string;
+  headerName: string;
+  value: string;
+  hasValue: boolean;
+  valuePreview?: string;
+  remark: string;
+}
 let apiEnvDrafts: EnvDraftRow[] = [];
+let apiBaseUrlDrafts: BaseUrlPresetPublic[] = [];
+let apiPrefixDrafts: GatewayPrefixPresetPublic[] = [];
+let apiAuthPresetDrafts: AuthPresetDraftRow[] = [];
+let apiActiveAuthPresetDraft = '';
 let apiProfilesJsonDraft = '[]';
 let apiDefaultAuthDraft = '';
 let apiTimeoutDraft = '20000';
@@ -465,9 +521,21 @@ function matchProfileInUi(opts: {
   return null;
 }
 
+function effectiveRunnerBaseUrlOverride(): string {
+  if (runner.baseUrlSelection === '__custom__') return runner.customBaseUrl.trim();
+  return runner.baseUrlSelection.trim();
+}
+
+function effectiveRunnerPrefixOverride(): string | undefined {
+  if (runner.prefixSelection === '__auto__') return undefined;
+  if (runner.prefixSelection === '__custom__') return runner.customPrefix.trim();
+  return runner.prefixSelection;
+}
+
 function computeResolvedPreview(): { url: string; authText: string; envType: string; envName: string; profileName: string } {
   const cfg = state.apiConfig;
   const envs = cfg?.environments || [];
+  const authPresets = cfg?.authPresets || [];
   const env = envs.find((e) => e.id === runner.envId) || envs.find((e) => e.id === cfg?.activeEnvId) || envs[0] || null;
   const profile = matchProfileInUi({
     profileId: runner.profileId,
@@ -477,29 +545,52 @@ function computeResolvedPreview(): { url: string; authText: string; envType: str
   });
   const target = profile?.envTargets?.[env?.id || ''];
   const rawInput = runner.urlOrPath.trim();
+  const explicitBase = effectiveRunnerBaseUrlOverride();
+  const explicitPrefix = effectiveRunnerPrefixOverride();
 
   let url = rawInput || '/';
   if (!/^https?:\/\//i.test(rawInput)) {
-    const base = (target?.baseUrl || env?.defaultBaseUrl || '').replace(/\/+$/, '');
+    const base = (explicitBase || target?.baseUrl || env?.defaultBaseUrl || '').replace(/\/+$/, '');
     let p = rawInput || '/';
     if (!p.startsWith('/')) p = `/${p}`;
-    for (const st of target?.stripPrefixes || []) {
-      const norm = st.startsWith('/') ? st : `/${st}`;
-      if (p.toLowerCase().startsWith(`${norm.toLowerCase()}/`)) {
-        p = p.slice(norm.length);
-        break;
+    const knownPrefixes = [
+      ...(target?.stripPrefixes || []),
+      ...((cfg?.gatewayPrefixPresets || []).map((g) => g.prefix).filter(Boolean)),
+    ];
+
+    if (explicitPrefix !== undefined) {
+      for (const st of knownPrefixes) {
+        const norm = st.startsWith('/') ? st : `/${st}`;
+        if (p.toLowerCase().startsWith(`${norm.toLowerCase()}/`)) {
+          p = p.slice(norm.length);
+          break;
+        }
       }
-    }
-    const addPrefix =
-      target && target.pathPrefix !== undefined
-        ? target.pathPrefix
-        : env?.envType !== 'local' && profile?.gatewayPrefix
-        ? profile.gatewayPrefix
-        : '';
-    if (addPrefix) {
-      const norm = addPrefix.startsWith('/') ? addPrefix : `/${addPrefix}`;
-      if (!p.toLowerCase().startsWith(`${norm.toLowerCase()}/`) && p.toLowerCase() !== norm.toLowerCase()) {
-        p = `${norm}${p}`;
+      if (explicitPrefix) {
+        const norm = explicitPrefix.startsWith('/') ? explicitPrefix : `/${explicitPrefix}`;
+        if (!p.toLowerCase().startsWith(`${norm.toLowerCase()}/`) && p.toLowerCase() !== norm.toLowerCase()) {
+          p = `${norm}${p}`;
+        }
+      }
+    } else {
+      for (const st of target?.stripPrefixes || []) {
+        const norm = st.startsWith('/') ? st : `/${st}`;
+        if (p.toLowerCase().startsWith(`${norm.toLowerCase()}/`)) {
+          p = p.slice(norm.length);
+          break;
+        }
+      }
+      const addPrefix =
+        target && target.pathPrefix !== undefined
+          ? target.pathPrefix
+          : env?.envType !== 'local' && profile?.gatewayPrefix
+          ? profile.gatewayPrefix
+          : '';
+      if (addPrefix) {
+        const norm = addPrefix.startsWith('/') ? addPrefix : `/${addPrefix}`;
+        if (!p.toLowerCase().startsWith(`${norm.toLowerCase()}/`) && p.toLowerCase() !== norm.toLowerCase()) {
+          p = `${norm}${p}`;
+        }
       }
     }
     url = base ? `${base}${p}` : `(未配置 Base URL) ${p}`;
@@ -513,18 +604,32 @@ function computeResolvedPreview(): { url: string; authText: string; envType: str
     url += (url.includes('?') ? '&' : '?') + qs;
   }
 
-  let authText = '不带默认鉴权';
-  if (runner.overrideAuthorization.trim()) {
-    authText = '手动临时覆盖 Token';
+  let authText = '不带授权码';
+  if (runner.authPresetId === '__manual__' || runner.overrideAuthorization.trim()) {
+    authText = runner.overrideAuthorization.trim() ? '临时手填 Authorization' : '⚠ 请填写临时 Token';
+  } else if (runner.authPresetId === '__none__') {
+    authText = '不带授权码';
+  } else if (runner.authPresetId && runner.authPresetId !== '__auto__') {
+    const picked = authPresets.find((a) => a.id === runner.authPresetId);
+    authText = picked
+      ? `${picked.name} (${picked.headerName}: ${picked.valuePreview || 'DPAPI'})`
+      : '未知授权码';
   } else if (runner.useDefaultAuth) {
     if (target?.hasAuthorization) {
-      authText = `服务独立 Token (${target.authorizationPreview || 'DPAPI'})`;
+      authText = `服务专属 (${target.authorizationPreview || 'DPAPI'})`;
     } else if (env?.hasAuthorization) {
-      authText = `环境独立 Token (${env.authorizationPreview || 'DPAPI'})`;
-    } else if (cfg?.hasDefaultAuthorization) {
-      authText = `全局通用 Authorization (${cfg.defaultAuthorizationPreview || 'DPAPI'})`;
+      authText = `环境专属 (${env.authorizationPreview || 'DPAPI'})`;
     } else {
-      authText = '⚠ 未配置全局 Token（请先在设置页配置）';
+      const defPreset =
+        (cfg?.activeAuthPresetId ? authPresets.find((a) => a.id === cfg.activeAuthPresetId && a.hasValue) : null) ||
+        authPresets.find((a) => a.hasValue);
+      if (defPreset) {
+        authText = `默认: ${defPreset.name} (${defPreset.valuePreview || 'DPAPI'})`;
+      } else if (cfg?.hasDefaultAuthorization) {
+        authText = `全局通用 (${cfg.defaultAuthorizationPreview || 'DPAPI'})`;
+      } else {
+        authText = '⚠ 未配置授权码（点右上角配置）';
+      }
     }
   }
 
@@ -556,6 +661,7 @@ function syncApiSettingsDraftFromState(force = false) {
   apiSettingsInitialized = true;
   apiTimeoutDraft = String(cfg.timeoutMs || 20000);
   apiDefaultAuthDraft = '';
+  apiActiveAuthPresetDraft = String(cfg.activeAuthPresetId || '');
   apiEnvDrafts = (cfg.environments || []).map((e) => ({
     id: e.id,
     name: e.name,
@@ -566,6 +672,17 @@ function syncApiSettingsDraftFromState(force = false) {
     authorizationPreview: e.authorizationPreview,
     cookie: '',
     hasCookie: e.hasCookie,
+  }));
+  apiBaseUrlDrafts = (cfg.baseUrlPresets || []).map((b) => ({ ...b }));
+  apiPrefixDrafts = (cfg.gatewayPrefixPresets || []).map((g) => ({ ...g }));
+  apiAuthPresetDrafts = (cfg.authPresets || []).map((a) => ({
+    id: a.id,
+    name: a.name,
+    headerName: a.headerName || 'Authorization',
+    value: '',
+    hasValue: a.hasValue,
+    valuePreview: a.valuePreview,
+    remark: a.remark || '',
   }));
   apiProfilesJsonDraft = JSON.stringify(cfg.serviceProfiles || [], null, 2);
 }
@@ -583,6 +700,11 @@ function loadEndpointIntoRunner(ep: CallableEndpoint, opts: { showdocItemId?: st
     urlOrPath: ep.path || '/',
     envId: activeEnv,
     profileId: matched?.id || '',
+    baseUrlSelection: '',
+    customBaseUrl: '',
+    prefixSelection: '__auto__',
+    customPrefix: '',
+    authPresetId: runner.authPresetId || '__auto__',
     showdocItemId: opts.showdocItemId || '',
     workspacePath: opts.workspacePath || ep.repoDir || '',
     queryText: kvToLines(ep.queryParams),
@@ -609,19 +731,28 @@ function loadEndpointIntoRunner(ep: CallableEndpoint, opts: { showdocItemId?: st
 }
 
 function loadHistoryIntoRunner(h: ApiHistoryEntry) {
+  const knownBaseUrls = new Set((state.apiConfig?.baseUrlPresets || []).map((b) => b.baseUrl));
+  const savedBase = h.overrideBaseUrl || '';
+  const knownPrefixes = new Set((state.apiConfig?.gatewayPrefixPresets || []).map((g) => g.prefix));
+  const savedPre = h.overridePrefix ?? '__auto__';
   runner = {
     name: h.name,
     method: h.method,
     urlOrPath: h.urlOrPath || h.finalUrl,
     envId: h.envId || state.apiConfig?.activeEnvId || 'test',
     profileId: h.profileId || '',
+    baseUrlSelection: !savedBase ? '' : knownBaseUrls.has(savedBase) ? savedBase : '__custom__',
+    customBaseUrl: savedBase && !knownBaseUrls.has(savedBase) ? savedBase : '',
+    prefixSelection: savedPre === '__auto__' || knownPrefixes.has(savedPre) ? savedPre : '__custom__',
+    customPrefix: savedPre !== '__auto__' && !knownPrefixes.has(savedPre) ? savedPre : '',
+    authPresetId: h.authPresetId || '__auto__',
     showdocItemId: '',
     workspacePath: '',
     queryText: kvToLines(h.queryParams),
     headersText: headersToLines(h.headers),
     bodyText: h.body || '',
     bodyType: h.bodyType || (h.body ? 'json' : 'none'),
-    useDefaultAuth: true,
+    useDefaultAuth: h.authPresetId !== '__none__',
     overrideAuthorization: '',
     overrideCookie: '',
     sourceLabel: `历史记录 · ${h.timestamp.replace('T', ' ').slice(5, 19)}`,
@@ -995,13 +1126,16 @@ async function executeRunnerRequest() {
       method: runner.method,
       envId: runner.envId,
       profileId: runner.profileId === '__none__' ? '' : runner.profileId,
+      overrideBaseUrl: effectiveRunnerBaseUrlOverride(),
+      overridePrefix: effectiveRunnerPrefixOverride(),
+      authPresetId: runner.authPresetId === '__manual__' ? '__auto__' : runner.authPresetId,
       showdocItemId: runner.profileId === '__none__' ? '' : runner.showdocItemId,
       workspacePath: runner.profileId === '__none__' ? '' : runner.workspacePath,
       queryParams: parseKvText(runner.queryText, '='),
       headers: parseKvText(runner.headersText, ':'),
       body: runner.bodyText,
       bodyType: runner.bodyType,
-      useDefaultAuth: runner.useDefaultAuth,
+      useDefaultAuth: runner.authPresetId !== '__none__' && runner.useDefaultAuth,
       overrideAuthorization: runner.overrideAuthorization.trim(),
       overrideCookie: runner.overrideCookie.trim(),
     });
@@ -1038,6 +1172,7 @@ async function saveApiSettings() {
   try {
     const sc = await callTool('showdoc_app_save_api_config', {
       activeEnvId: runner.envId || state.apiConfig?.activeEnvId || 'test',
+      activeAuthPresetId: apiActiveAuthPresetDraft,
       defaultAuthorization: apiDefaultAuthDraft.trim() || undefined,
       timeoutMs: Number(apiTimeoutDraft || 20000),
       environments: apiEnvDrafts.map((e) => ({
@@ -1050,6 +1185,28 @@ async function saveApiSettings() {
         cookie: e.cookie.trim() || undefined,
         clearCookie: e.clearCookie || false,
       })),
+      baseUrlPresets: apiBaseUrlDrafts
+        .filter((b) => b.baseUrl.trim())
+        .map((b, i) => ({
+          id: b.id.trim() || `url-${i + 1}`,
+          name: b.name.trim() || b.baseUrl.trim(),
+          envId: b.envId.trim() || 'custom',
+          baseUrl: b.baseUrl.trim(),
+        })),
+      gatewayPrefixPresets: apiPrefixDrafts.map((g, i) => ({
+        id: g.id.trim() || `pre-${i + 1}`,
+        name: g.name.trim() || (g.prefix.trim() || '无前缀'),
+        prefix: g.prefix.trim(),
+      })),
+      authPresets: apiAuthPresetDrafts
+        .filter((a) => a.name.trim() || a.id.trim())
+        .map((a, i) => ({
+          id: a.id.trim() || `auth-${i + 1}`,
+          name: a.name.trim() || a.id.trim(),
+          headerName: a.headerName.trim() || 'Authorization',
+          value: a.value.trim() || undefined,
+          remark: a.remark.trim(),
+        })),
       serviceProfiles: parsedProfiles,
     });
     if (sc.apiConfig) {
@@ -1336,6 +1493,85 @@ function renderRunnerPane(showBackToDoc = false): string {
             : ''
         }
 
+        <div class="preset-bar">
+          <div class="preset-cell">
+            <label for="runner-baseurl-select">🌐 环境地址 (Base URL)</label>
+            <select id="runner-baseurl-select" class="input mono">
+              <option value="" ${runner.baseUrlSelection === '' ? 'selected' : ''}>自动 (跟随环境与路由)</option>
+              ${(() => {
+                const urlPresets = cfg?.baseUrlPresets || [];
+                const envGroups = new Map<string, BaseUrlPresetPublic[]>();
+                for (const b of urlPresets) {
+                  const gKey = b.envId || 'custom';
+                  if (!envGroups.has(gKey)) envGroups.set(gKey, []);
+                  envGroups.get(gKey)!.push(b);
+                }
+                const orderedKeys = [
+                  runner.envId,
+                  ...Array.from(envGroups.keys()).filter((k) => k !== runner.envId),
+                ].filter((k, i, arr) => k && envGroups.has(k) && arr.indexOf(k) === i);
+                return orderedKeys
+                  .map((gKey) => {
+                    const envLabel = envs.find((e) => e.id === gKey)?.name || gKey;
+                    const items = envGroups.get(gKey) || [];
+                    return `<optgroup label="${esc(envLabel)}">${items
+                      .map(
+                        (b) =>
+                          `<option value="${esc(b.baseUrl)}" ${runner.baseUrlSelection === b.baseUrl ? 'selected' : ''}>${esc(b.name)} (${esc(b.baseUrl)})</option>`
+                      )
+                      .join('')}</optgroup>`;
+                  })
+                  .join('');
+              })()}
+              <option value="__custom__" ${runner.baseUrlSelection === '__custom__' ? 'selected' : ''}>+ 手填自定义地址...</option>
+            </select>
+            ${
+              runner.baseUrlSelection === '__custom__'
+                ? `<input id="runner-custom-baseurl" class="input mono" type="text" value="${esc(runner.customBaseUrl)}" placeholder="http://127.0.0.1:8080" />`
+                : ''
+            }
+          </div>
+
+          <div class="preset-cell">
+            <label for="runner-prefix-select">🔀 网关前缀 (Prefix)</label>
+            <select id="runner-prefix-select" class="input mono">
+              <option value="__auto__" ${runner.prefixSelection === '__auto__' ? 'selected' : ''}>自动 (跟随环境与路由)</option>
+              ${(cfg?.gatewayPrefixPresets || [])
+                .map(
+                  (g) =>
+                    `<option value="${esc(g.prefix)}" ${runner.prefixSelection === g.prefix ? 'selected' : ''}>${esc(g.name)}${g.prefix ? ` (${esc(g.prefix)})` : ''}</option>`
+                )
+                .join('')}
+              <option value="__custom__" ${runner.prefixSelection === '__custom__' ? 'selected' : ''}>+ 手填自定义前缀...</option>
+            </select>
+            ${
+              runner.prefixSelection === '__custom__'
+                ? `<input id="runner-custom-prefix" class="input mono" type="text" value="${esc(runner.customPrefix)}" placeholder="/api" />`
+                : ''
+            }
+          </div>
+
+          <div class="preset-cell">
+            <label for="runner-auth-select">🔑 授权码 (DPAPI 加密)</label>
+            <select id="runner-auth-select" class="input">
+              <option value="__auto__" ${runner.authPresetId === '__auto__' ? 'selected' : ''}>自动 (跟随默认/服务)</option>
+              ${(cfg?.authPresets || [])
+                .map(
+                  (a) =>
+                    `<option value="${esc(a.id)}" ${runner.authPresetId === a.id ? 'selected' : ''}>${cfg?.activeAuthPresetId === a.id ? '★ ' : ''}${esc(a.name)}${a.valuePreview ? ` (${esc(a.valuePreview)})` : ''}</option>`
+                )
+                .join('')}
+              <option value="__none__" ${runner.authPresetId === '__none__' ? 'selected' : ''}>不带授权码</option>
+              <option value="__manual__" ${runner.authPresetId === '__manual__' ? 'selected' : ''}>+ 临时手填 Token...</option>
+            </select>
+            ${
+              runner.authPresetId === '__manual__'
+                ? `<input id="runner-override-auth" class="input mono" type="password" value="${esc(runner.overrideAuthorization)}" placeholder="输入本次临时 Authorization" />`
+                : ''
+            }
+          </div>
+        </div>
+
         <div class="url-bar">
           <select id="runner-method" class="input">
             ${['GET', 'POST', 'PUT', 'DELETE', 'PATCH']
@@ -1351,14 +1587,6 @@ function renderRunnerPane(showBackToDoc = false): string {
           <strong>${esc(preview.url)}</strong>
           <span class="pill">路由: ${esc(preview.profileName)}</span>
           <span class="pill">鉴权: ${esc(preview.authText)}</span>
-        </div>
-
-        <div class="row-inline" style="flex-wrap:wrap;gap:10px;">
-          <label class="row-inline" style="cursor:pointer;font-size:12px;">
-            <input type="checkbox" id="runner-use-auth" ${runner.useDefaultAuth ? 'checked' : ''} />
-            自动注入 DPAPI 加密 Authorization
-          </label>
-          <input id="runner-override-auth" class="input mono" style="flex:1;min-width:190px;height:26px;font-size:11.5px;" type="password" value="${esc(runner.overrideAuthorization)}" placeholder="临时覆盖 Authorization（留空使用已配置环境/全局 Token）" />
         </div>
 
         <div>
@@ -1551,23 +1779,28 @@ function renderRunnerView(): string {
 }
 
 function renderApiSettingsSection(): string {
-  const apiCfg = state.apiConfig;
   return `
     <section class="card">
       <div class="card-head">
         <div>
-          <h3>全局通用 Authorization 与多环境配置</h3>
-          <p class="muted">支持配置本地、测试、线上等多种环境（所有环境均支持全方法调试）。所有 Token 与 Cookie 均经 Windows DPAPI 本地加密保存，绝不回显明文或写入仓库。</p>
+          <h3>🔑 授权码管理（支持配置多个，调试台下拉切换）</h3>
+          <p class="muted">所有授权码均经 Windows DPAPI (CurrentUser) 加密保存于本地插件目录，永不回显明文或写入代码仓库。</p>
         </div>
-        <span class="status-badge ${apiCfg?.hasDefaultAuthorization ? 'status-ok' : 'status-warn'}">
-          ${apiCfg?.hasDefaultAuthorization ? `通用 Token 已加密 (${esc(apiCfg.defaultAuthorizationPreview || 'DPAPI')})` : '未配置通用 Token'}
-        </span>
+        <button type="button" class="btn btn-sm btn-primary" id="btn-add-auth">+ 新增授权码</button>
       </div>
 
       <div class="grid-2">
         <div class="form-field" style="margin-bottom:0;">
-          <label for="api-default-auth">全局通用 Authorization ${apiCfg?.hasDefaultAuthorization ? '<span class="muted">（留空保持当前已加密 Token）</span>' : ''}</label>
-          <input id="api-default-auth" class="input mono" type="password" value="${esc(apiDefaultAuthDraft)}" placeholder="${apiCfg?.hasDefaultAuthorization ? '留空保持不变，输入新值则覆盖' : '输入通用 Authorization 值'}" />
+          <label for="api-active-auth">默认授权码（调试台选“自动”时使用）</label>
+          <select id="api-active-auth" class="input">
+            <option value="" ${apiActiveAuthPresetDraft === '' ? 'selected' : ''}>自动顺位第一个已配置授权码</option>
+            ${apiAuthPresetDrafts
+              .map(
+                (a) =>
+                  `<option value="${esc(a.id)}" ${apiActiveAuthPresetDraft === a.id ? 'selected' : ''}>${esc(a.name || a.id)}${a.valuePreview ? ` (${esc(a.valuePreview)})` : ''}</option>`
+              )
+              .join('')}
+          </select>
         </div>
         <div class="form-field" style="margin-bottom:0;">
           <label for="api-timeout-ms">默认请求超时 (ms)</label>
@@ -1575,8 +1808,106 @@ function renderApiSettingsSection(): string {
         </div>
       </div>
 
-      <div class="card-head" style="margin-top:4px;">
-        <h4 style="margin:0;font-size:13px;">环境列表（本地 / 测试 / 线上 / 自定义）</h4>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        ${
+          apiAuthPresetDrafts.length === 0
+            ? '<div class="empty-tree">暂无授权码，点击右上角「+ 新增授权码」添加。</div>'
+            : apiAuthPresetDrafts
+                .map(
+                  (a, idx) => `
+                    <div class="env-card">
+                      <div class="row-inline" style="justify-content:space-between;">
+                        <div class="row-inline">
+                          <span class="pill">${esc(a.headerName || 'Authorization')}</span>
+                          <strong>${esc(a.name || a.id || '新授权码')}</strong>
+                          ${a.hasValue ? `<span class="status-badge status-ok">已加密 (${esc(a.valuePreview || 'DPAPI')})</span>` : '<span class="status-badge status-warn">未填值</span>'}
+                        </div>
+                        <button type="button" class="btn btn-sm btn-danger" data-del-auth="${idx}">删除</button>
+                      </div>
+                      <div class="grid-2">
+                        <div class="form-field" style="margin-bottom:0;">
+                          <label>显示名称</label>
+                          <input class="input" data-auth-field="name" data-auth-idx="${idx}" value="${esc(a.name)}" placeholder="例如：通用 Authorization / 个人登录 Token" />
+                        </div>
+                        <div class="form-field" style="margin-bottom:0;">
+                          <label>请求头名称</label>
+                          <input class="input mono" data-auth-field="headerName" data-auth-idx="${idx}" value="${esc(a.headerName)}" placeholder="Authorization 或 Cookie" />
+                        </div>
+                        <div class="form-field" style="margin-bottom:0;">
+                          <label>授权码值 ${a.hasValue ? '<span class="muted">（留空保持已加密值）</span>' : ''}</label>
+                          <input class="input mono" type="password" data-auth-field="value" data-auth-idx="${idx}" value="${esc(a.value)}" placeholder="${a.hasValue ? '留空保持原密文不变' : '粘贴授权码 / Token / Cookie'}" />
+                        </div>
+                        <div class="form-field" style="margin-bottom:0;">
+                          <label>备注（可选）</label>
+                          <input class="input" data-auth-field="remark" data-auth-idx="${idx}" value="${esc(a.remark)}" placeholder="适用环境或说明" />
+                        </div>
+                      </div>
+                    </div>
+                  `
+                )
+                .join('')
+        }
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h3>🌐 各个环境的 URL 地址池（调试台下拉可选）</h3>
+          <p class="muted">把本地各服务端口、测试网关、线上地址统一维护在这里，调试时直接下拉切换（全环境支持所有 HTTP 方法）。</p>
+        </div>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-add-baseurl">+ 新增环境地址</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        ${apiBaseUrlDrafts
+          .map(
+            (b, idx) => `
+              <div class="inline-row-grid">
+                <select class="input" data-burl-field="envId" data-burl-idx="${idx}">
+                  ${apiEnvDrafts
+                    .map((e) => `<option value="${esc(e.id)}" ${b.envId === e.id ? 'selected' : ''}>${esc(e.name)}</option>`)
+                    .join('')}
+                  <option value="custom" ${!apiEnvDrafts.some((e) => e.id === b.envId) ? 'selected' : ''}>其他</option>
+                </select>
+                <input class="input" data-burl-field="name" data-burl-idx="${idx}" value="${esc(b.name)}" placeholder="显示名称，如：测试网关" />
+                <input class="input mono" data-burl-field="baseUrl" data-burl-idx="${idx}" value="${esc(b.baseUrl)}" placeholder="http://127.0.0.1:8080" />
+                <button type="button" class="btn btn-sm btn-danger" data-del-burl="${idx}">删</button>
+              </div>
+            `
+          )
+          .join('')}
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h3>🔀 网关前缀池（调试台下拉可选）</h3>
+          <p class="muted">统一维护常用网关服务前缀，本地直连选「无前缀」，走测试/线上网关直接下拉选对应前缀。</p>
+        </div>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-add-prefix">+ 新增网关前缀</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        ${apiPrefixDrafts
+          .map(
+            (g, idx) => `
+              <div class="prefix-row-grid">
+                <input class="input" data-pre-field="name" data-pre-idx="${idx}" value="${esc(g.name)}" placeholder="显示名称，如：财务系统" />
+                <input class="input mono" data-pre-field="prefix" data-pre-idx="${idx}" value="${esc(g.prefix)}" placeholder="/api（留空表示无前缀）" />
+                <button type="button" class="btn btn-sm btn-danger" data-del-pre="${idx}">删</button>
+              </div>
+            `
+          )
+          .join('')}
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h3>环境标签与默认路由</h3>
+          <p class="muted">顶部环境切换胶囊定义，以及按项目/ShowDoc ID 自动匹配的默认路由规则。</p>
+        </div>
         <button type="button" class="btn btn-sm btn-secondary" id="btn-add-env">+ 新增环境</button>
       </div>
 
@@ -1610,16 +1941,8 @@ function renderApiSettingsSection(): string {
                     </select>
                   </div>
                   <div class="form-field" style="margin-bottom:0;">
-                    <label>默认 Base URL（网关/服务地址）</label>
+                    <label>默认 Base URL</label>
                     <input class="input mono" data-env-field="defaultBaseUrl" data-env-idx="${idx}" value="${esc(e.defaultBaseUrl)}" placeholder="http://127.0.0.1:8080" />
-                  </div>
-                  <div class="form-field" style="margin-bottom:0;">
-                    <label>该环境独立 Token ${e.hasAuthorization ? `<span class="muted">(${esc(e.authorizationPreview || '已保存')})</span>` : '<span class="muted">(留空继承全局)</span>'}</label>
-                    <input class="input mono" type="password" data-env-field="authorization" data-env-idx="${idx}" value="${esc(e.authorization)}" placeholder="留空继承全局或保持现状" />
-                  </div>
-                  <div class="form-field" style="margin-bottom:0;">
-                    <label>该环境 Cookie ${e.hasCookie ? '<span class="muted">(已加密保存)</span>' : '<span class="muted">(可选)</span>'}</label>
-                    <input class="input mono" type="password" data-env-field="cookie" data-env-idx="${idx}" value="${esc(e.cookie)}" placeholder="留空保持现状" />
                   </div>
                 </div>
               </div>
@@ -1628,13 +1951,15 @@ function renderApiSettingsSection(): string {
           .join('')}
       </div>
 
-      <div class="form-field" style="margin-bottom:0;">
-        <label for="api-profiles-json">服务路由规则（JSON，用于按项目/ShowDoc ID 自动映射本地端口、测试/线上网关前缀与服务专属 Token）</label>
-        <textarea id="api-profiles-json" class="input textarea mono" rows="8">${esc(apiProfilesJsonDraft)}</textarea>
-      </div>
+      <details>
+        <summary style="cursor:pointer;font-weight:600;font-size:12px;color:var(--fg-2);">高级：服务自动路由规则 JSON（可选展开编辑）</summary>
+        <div class="form-field" style="margin-top:8px;margin-bottom:0;">
+          <textarea id="api-profiles-json" class="input textarea mono" rows="7">${esc(apiProfilesJsonDraft)}</textarea>
+        </div>
+      </details>
 
       <div class="btn-row">
-        <button type="button" class="btn btn-primary" id="btn-save-api-config">加密保存多环境与鉴权配置</button>
+        <button type="button" class="btn btn-primary" id="btn-save-api-config">💾 加密保存全部配置（URL / 前缀 / 授权码）</button>
       </div>
     </section>
   `;
@@ -2020,12 +2345,40 @@ function bindEvents() {
   root.querySelectorAll<HTMLButtonElement>('[data-pick-env]').forEach((btn) => {
     btn.addEventListener('click', () => {
       runner.envId = btn.dataset.pickEnv!;
+      runner.baseUrlSelection = '';
+      runner.prefixSelection = '__auto__';
       render();
     });
   });
   document.getElementById('runner-profile-select')?.addEventListener('change', (e) => {
     runner.profileId = (e.currentTarget as HTMLSelectElement).value;
+    runner.baseUrlSelection = '';
+    runner.prefixSelection = '__auto__';
+    render();
+  });
+  document.getElementById('runner-baseurl-select')?.addEventListener('change', (e) => {
+    runner.baseUrlSelection = (e.currentTarget as HTMLSelectElement).value;
+    render();
+  });
+  document.getElementById('runner-custom-baseurl')?.addEventListener('input', (e) => {
+    runner.customBaseUrl = (e.currentTarget as HTMLInputElement).value;
     updateResolvedPreviewDom();
+  });
+  document.getElementById('runner-prefix-select')?.addEventListener('change', (e) => {
+    runner.prefixSelection = (e.currentTarget as HTMLSelectElement).value;
+    render();
+  });
+  document.getElementById('runner-custom-prefix')?.addEventListener('input', (e) => {
+    runner.customPrefix = (e.currentTarget as HTMLInputElement).value;
+    updateResolvedPreviewDom();
+  });
+  document.getElementById('runner-auth-select')?.addEventListener('change', (e) => {
+    runner.authPresetId = (e.currentTarget as HTMLSelectElement).value;
+    runner.useDefaultAuth = runner.authPresetId !== '__none__';
+    if (runner.authPresetId !== '__manual__') {
+      runner.overrideAuthorization = '';
+    }
+    render();
   });
   document.getElementById('runner-method')?.addEventListener('change', (e) => {
     runner.method = (e.currentTarget as HTMLSelectElement).value;
@@ -2040,10 +2393,6 @@ function bindEvents() {
       e.preventDefault();
       executeRunnerRequest();
     }
-  });
-  document.getElementById('runner-use-auth')?.addEventListener('change', (e) => {
-    runner.useDefaultAuth = (e.currentTarget as HTMLInputElement).checked;
-    updateResolvedPreviewDom();
   });
   document.getElementById('runner-override-auth')?.addEventListener('input', (e) => {
     runner.overrideAuthorization = (e.currentTarget as HTMLInputElement).value;
@@ -2106,14 +2455,100 @@ function bindEvents() {
     });
   });
 
-  document.getElementById('api-default-auth')?.addEventListener('input', (e) => {
-    apiDefaultAuthDraft = (e.currentTarget as HTMLInputElement).value;
+  document.getElementById('api-active-auth')?.addEventListener('change', (e) => {
+    apiActiveAuthPresetDraft = (e.currentTarget as HTMLSelectElement).value;
   });
   document.getElementById('api-timeout-ms')?.addEventListener('input', (e) => {
     apiTimeoutDraft = (e.currentTarget as HTMLInputElement).value;
   });
   document.getElementById('api-profiles-json')?.addEventListener('input', (e) => {
     apiProfilesJsonDraft = (e.currentTarget as HTMLTextAreaElement).value;
+  });
+  root.querySelectorAll<HTMLInputElement>('[data-auth-field]').forEach((el) => {
+    el.addEventListener('input', () => {
+      const idx = Number(el.dataset.authIdx || 0);
+      const field = el.dataset.authField as keyof AuthPresetDraftRow;
+      if (apiAuthPresetDrafts[idx]) {
+        (apiAuthPresetDrafts[idx] as unknown as Record<string, unknown>)[field] = el.value;
+      }
+    });
+  });
+  document.getElementById('btn-add-auth')?.addEventListener('click', () => {
+    apiAuthPresetDrafts.push({
+      id: `auth_${Date.now().toString(36)}`,
+      name: `授权码 ${apiAuthPresetDrafts.length + 1}`,
+      headerName: 'Authorization',
+      value: '',
+      hasValue: false,
+      remark: '',
+    });
+    render();
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-del-auth]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.delAuth || -1);
+      if (idx >= 0) {
+        const removed = apiAuthPresetDrafts.splice(idx, 1)[0];
+        if (removed && apiActiveAuthPresetDraft === removed.id) {
+          apiActiveAuthPresetDraft = '';
+        }
+        render();
+      }
+    });
+  });
+  root.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-burl-field]').forEach((el) => {
+    const evt = el.tagName === 'SELECT' ? 'change' : 'input';
+    el.addEventListener(evt, () => {
+      const idx = Number(el.dataset.burlIdx || 0);
+      const field = el.dataset.burlField as keyof BaseUrlPresetPublic;
+      if (apiBaseUrlDrafts[idx]) {
+        (apiBaseUrlDrafts[idx] as unknown as Record<string, unknown>)[field] = el.value;
+      }
+    });
+  });
+  document.getElementById('btn-add-baseurl')?.addEventListener('click', () => {
+    apiBaseUrlDrafts.push({
+      id: `url_${Date.now().toString(36)}`,
+      name: '新环境地址',
+      envId: apiEnvDrafts[0]?.id || 'local',
+      baseUrl: 'http://127.0.0.1:8080',
+    });
+    render();
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-del-burl]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.delBurl || -1);
+      if (idx >= 0) {
+        apiBaseUrlDrafts.splice(idx, 1);
+        render();
+      }
+    });
+  });
+  root.querySelectorAll<HTMLInputElement>('[data-pre-field]').forEach((el) => {
+    el.addEventListener('input', () => {
+      const idx = Number(el.dataset.preIdx || 0);
+      const field = el.dataset.preField as keyof GatewayPrefixPresetPublic;
+      if (apiPrefixDrafts[idx]) {
+        (apiPrefixDrafts[idx] as unknown as Record<string, unknown>)[field] = el.value;
+      }
+    });
+  });
+  document.getElementById('btn-add-prefix')?.addEventListener('click', () => {
+    apiPrefixDrafts.push({
+      id: `pre_${Date.now().toString(36)}`,
+      name: '新服务前缀',
+      prefix: '/service',
+    });
+    render();
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-del-pre]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.delPre || -1);
+      if (idx >= 0) {
+        apiPrefixDrafts.splice(idx, 1);
+        render();
+      }
+    });
   });
   root.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-env-field]').forEach((el) => {
     const evt = el.tagName === 'SELECT' ? 'change' : 'input';

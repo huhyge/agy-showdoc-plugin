@@ -263,6 +263,52 @@ test('ShowDocStore encrypts API tokens and executes real loopback HTTP request',
     assert.equal(parsed.echo.hello, 'world');
     assert.equal(execRes.request.headers.Authorization.includes('secret-universal-token-abcdef'), false);
     assert.equal(execRes.request.curl.includes('secret-universal-token-abcdef'), false);
+
+    // Verify multi-authPresets, baseUrlPresets, and gatewayPrefixPresets overrides
+    const pub2 = store.saveApiConfig({
+      activeAuthPresetId: 'p2',
+      baseUrlPresets: [
+        { id: 'u1', name: '本地测试端口', envId: 'local', baseUrl: `http://127.0.0.1:${port}` },
+      ],
+      gatewayPrefixPresets: [
+        { id: 'none', name: '无前缀', prefix: '' },
+        { id: 'svc', name: '业务网关', prefix: '/svc' },
+      ],
+      authPresets: [
+        { id: 'p1', name: '授权码A', headerName: 'Authorization', value: 'token-alpha-11111111' },
+        { id: 'p2', name: '授权码B', headerName: 'Authorization', value: 'token-beta-22222222' },
+        { id: 'p3', name: '会话Cookie', headerName: 'Cookie', value: 'SESSION=xyz987654321' },
+      ],
+    });
+    assert.equal(pub2.authPresets.length, 3);
+    assert.equal(pub2.baseUrlPresets.length, 1);
+    assert.equal(pub2.gatewayPrefixPresets.length, 2);
+
+    const cfg2 = store.getApiConfigWithSecrets();
+    const rOverride = resolveTargetRequest({
+      apiConfig: cfg2,
+      envId: 'prod',
+      overrideBaseUrl: `http://127.0.0.1:${port}`,
+      overridePrefix: '/svc',
+      authPresetId: 'p3',
+      urlOrPath: '/order/get',
+      method: 'GET',
+    });
+    assert.equal(rOverride.url, `http://127.0.0.1:${port}/svc/order/get`);
+    assert.equal(rOverride.headers.Cookie, 'SESSION=xyz987654321');
+    assert.equal(rOverride.headers.Authorization, undefined);
+
+    const rNoPrefix = resolveTargetRequest({
+      apiConfig: cfg2,
+      envId: 'local',
+      overrideBaseUrl: `http://127.0.0.1:${port}`,
+      overridePrefix: '',
+      authPresetId: 'p1',
+      urlOrPath: '/svc/order/get',
+      method: 'GET',
+    });
+    assert.equal(rNoPrefix.url, `http://127.0.0.1:${port}/order/get`);
+    assert.equal(rNoPrefix.headers.Authorization, 'token-alpha-11111111');
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

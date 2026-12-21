@@ -282,6 +282,15 @@ async function build() {
     }
     .env-card { border: 1px solid var(--bd-1); border-radius: 8px; padding: 10px 12px; background: var(--bg-1); display: flex; flex-direction: column; gap: 8px; }
     .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; }
+    .preset-bar {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 6px;
+      padding: 8px 10px; border-radius: 8px; background: var(--bg-2); border: 1px solid var(--bd-1);
+    }
+    .preset-cell { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+    .preset-cell label { font-size: 11px; font-weight: 700; color: var(--fg-2); }
+    .preset-cell select, .preset-cell input { width: 100%; height: 28px; font-size: 12px; }
+    .inline-row-grid { display: grid; grid-template-columns: 110px 1fr 1.4fr auto; gap: 6px; align-items: center; }
+    .prefix-row-grid { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; align-items: center; }
     .mono { font-family: var(--mono); }
     .hint-warn { padding: 8px 10px; border-radius: 6px; background: var(--warn-bg); color: var(--warn-fg); font-size: 12px; font-weight: 600; }
     .ep-switcher { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 10px; background: var(--info-bg); border-radius: 6px; font-size: 12px; }

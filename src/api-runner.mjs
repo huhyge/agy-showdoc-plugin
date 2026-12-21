@@ -82,6 +82,9 @@ export function resolveTargetRequest({
   showdocItemId = '',
   workspacePath = '',
   urlOrPath = '',
+  overrideBaseUrl = '',
+  overridePrefix = undefined,
+  authPresetId = '',
   method = 'GET',
   queryParams = {},
   headers = {},
@@ -102,30 +105,48 @@ export function resolveTargetRequest({
 
   const envTarget = profile?.envTargets?.[env?.id || ''] || {};
   const rawInput = String(urlOrPath || '').trim();
+  const explicitBase = String(overrideBaseUrl || '').trim().replace(/\/+$/, '');
+  const hasExplicitPrefix = overridePrefix !== undefined && overridePrefix !== null && overridePrefix !== '__auto__';
   let finalUrlStr = '';
 
   if (/^https?:\/\//i.test(rawInput)) {
     finalUrlStr = rawInput;
   } else {
-    const baseUrl = String(envTarget.baseUrl || env?.defaultBaseUrl || '').trim().replace(/\/+$/, '');
+    const baseUrl = String(explicitBase || envTarget.baseUrl || env?.defaultBaseUrl || '').trim().replace(/\/+$/, '');
     if (!baseUrl) {
       throw new Error(
-        `当前环境「${env?.name || envId || '未选择'}」未配置 Base URL，请先在「设置与环境 -> API 多环境与 Token」中配置，或直接输入完整 http(s):// 地址。`
+        `当前环境「${env?.name || envId || '未选择'}」未配置 Base URL，请先在下拉框选择目标地址或到设置页配置，也可直接输入完整 http(s):// 地址。`
       );
     }
 
     let effPath = rawInput || '/';
-    if (Array.isArray(envTarget.stripPrefixes) && envTarget.stripPrefixes.length > 0) {
-      effPath = stripLeadingPrefix(effPath, envTarget.stripPrefixes);
-    }
-    const addPrefix =
-      envTarget.pathPrefix !== undefined
-        ? envTarget.pathPrefix
-        : env?.envType !== 'local' && profile?.gatewayPrefix
-        ? profile.gatewayPrefix
-        : '';
-    if (addPrefix) {
-      effPath = ensureLeadingPrefix(effPath, addPrefix);
+    const knownPrefixes = [
+      ...(Array.isArray(envTarget.stripPrefixes) ? envTarget.stripPrefixes : []),
+      ...(Array.isArray(apiConfig?.gatewayPrefixPresets)
+        ? apiConfig.gatewayPrefixPresets.map((g) => g.prefix).filter(Boolean)
+        : []),
+    ];
+
+    if (hasExplicitPrefix) {
+      const targetPre = String(overridePrefix || '').trim();
+      // If user explicitly picked "no prefix" or another prefix, strip any existing known gateway prefix first
+      effPath = stripLeadingPrefix(effPath, knownPrefixes);
+      if (targetPre) {
+        effPath = ensureLeadingPrefix(effPath, targetPre);
+      }
+    } else {
+      if (Array.isArray(envTarget.stripPrefixes) && envTarget.stripPrefixes.length > 0) {
+        effPath = stripLeadingPrefix(effPath, envTarget.stripPrefixes);
+      }
+      const addPrefix =
+        envTarget.pathPrefix !== undefined
+          ? envTarget.pathPrefix
+          : env?.envType !== 'local' && profile?.gatewayPrefix
+          ? profile.gatewayPrefix
+          : '';
+      if (addPrefix) {
+        effPath = ensureLeadingPrefix(effPath, addPrefix);
+      }
     }
     if (!effPath.startsWith('/')) effPath = `/${effPath}`;
     finalUrlStr = `${baseUrl}${effPath}`;
@@ -159,15 +180,34 @@ export function resolveTargetRequest({
   mergeObj(headers);
 
   // Resolve Authorization priority:
-  // 1. Explicit per-call override -> 2. Explicit user header -> 3. Profile env override -> 4. Env auth -> 5. Global defaultAuthorization
+  // 1. Explicit per-call override -> 2. Explicit user header -> 3. Explicit authPresetId dropdown
+  // -> 4. Profile env override -> 5. Env auth -> 6. Active authPreset -> 7. Global defaultAuthorization
   let authSource = 'none';
+  const authPresets = Array.isArray(apiConfig?.authPresets) ? apiConfig.authPresets : [];
   const existingAuthKey = Object.keys(mergedHeaders).find((k) => k.toLowerCase() === 'authorization');
+  const setPresetHeader = (preset) => {
+    const hName = String(preset.headerName || 'Authorization').trim() || 'Authorization';
+    const dupKey = Object.keys(mergedHeaders).find((k) => k.toLowerCase() === hName.toLowerCase());
+    if (dupKey) delete mergedHeaders[dupKey];
+    mergedHeaders[hName] = preset.value;
+    authSource = `preset:${preset.name}`;
+  };
+
   if (overrideAuthorization) {
     if (existingAuthKey) delete mergedHeaders[existingAuthKey];
     mergedHeaders.Authorization = String(overrideAuthorization).trim();
     authSource = 'manual-override';
   } else if (existingAuthKey) {
     authSource = 'request-header';
+  } else if (authPresetId === '__none__') {
+    authSource = 'none';
+  } else if (authPresetId && authPresetId !== '__auto__') {
+    const picked = authPresets.find((a) => a.id === authPresetId && a.value);
+    if (picked) {
+      setPresetHeader(picked);
+    } else {
+      throw new Error(`未找到或未配置密文的授权码预设: ${authPresetId}`);
+    }
   } else if (useDefaultAuth) {
     if (envTarget.authorization) {
       mergedHeaders.Authorization = envTarget.authorization;
@@ -175,9 +215,17 @@ export function resolveTargetRequest({
     } else if (env?.authorization) {
       mergedHeaders.Authorization = env.authorization;
       authSource = `env:${env.name || env.id}`;
-    } else if (apiConfig?.defaultAuthorization) {
-      mergedHeaders.Authorization = apiConfig.defaultAuthorization;
-      authSource = 'global-default';
+    } else {
+      const defaultPreset =
+        (apiConfig?.activeAuthPresetId
+          ? authPresets.find((a) => a.id === apiConfig.activeAuthPresetId && a.value)
+          : null) || authPresets.find((a) => a.value);
+      if (defaultPreset) {
+        setPresetHeader(defaultPreset);
+      } else if (apiConfig?.defaultAuthorization) {
+        mergedHeaders.Authorization = apiConfig.defaultAuthorization;
+        authSource = 'global-default';
+      }
     }
   }
 

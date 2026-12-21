@@ -7,10 +7,10 @@ An [Antigravity](https://antigravity.google) plugin that integrates **ShowDoc** 
 - **Triple Authentication & Local Secret Storage**
   - Supports **Username + Password** (with automatic visual CAPTCHA handling when required), **Single-Project Access Password + CAPTCHA**, and **Browser Cookie** authorization.
   - Credentials stay out of model context and repository files, stored under `${PLUGIN_DATA}` (Windows uses `CurrentUser` DPAPI encryption).
-- **Interactive Documentation Workbench**
-  - Browse accessible projects, directory trees, and recent pages.
+- **Interactive Documentation & API Runner Workbench**
+  - Browse accessible projects, directory trees, recent pages, and publish/update ShowDoc pages (`showdoc_save_page`).
   - Full-text keyword search inside project catalogs and quick jump by ShowDoc URL or `pageId`.
-  - Clean Markdown rendering for API documentation and one-click citation into Agent chat.
+  - **One-Click API Invocation**: Parse endpoints from ShowDoc pages or scan local IDE backend/frontend workspaces (`Spring MVC` / `Axios` / `fetch`), switch **Environment Base URL**, **Gateway Prefix**, and **Multiple DPAPI-Encrypted Authorization Presets** via dropdowns, and send live HTTP requests with formatted JSON response & history.
 - **Terminal Fallback CLI**
   - Includes `bin/showdoc-cli.mjs` (`status`, `login`, `items`, `page`, `catalog`, `search`) sharing the same DPAPI-encrypted `${PLUGIN_DATA}` store.
 

@@ -1,6 +1,6 @@
 {
   "name": "agy-showdoc-plugin",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
   "description": "ShowDoc & Multi-Env One-Click API Runner MCP Server and Workbench plugin for Antigravity",

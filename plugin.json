@@ -1,7 +1,7 @@
 {
   "name": "showdoc",
   "displayName": "ShowDoc",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "repository": "https://github.com/huhyge/agy-showdoc-plugin",
   "description": "ShowDoc API docs & One-Click HTTP API Runner Workbench for Antigravity: browse/publish Markdown docs, scan local Spring MVC & frontend API endpoints with DTO JSON skeletons, and invoke APIs across local/test/prod environments with Windows DPAPI-encrypted Authorization.",
   "logo": "assets/logo.svg",

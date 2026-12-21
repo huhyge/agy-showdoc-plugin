@@ -553,8 +553,22 @@ server.registerTool(
         '已配置环境:',
         ...(apiConfig.environments || []).map(
           (e) =>
-            `- [${e.id}] ${e.name} (${e.envType}) -> ${e.defaultBaseUrl || '(未设默认地址)'} | 独立Token: ${e.hasAuthorization ? e.authorizationPreview : '继承全局'}`
+            `- [${e.id}] ${e.name} (${e.envType}) -> ${e.defaultBaseUrl || '(未设默认地址)'} | 独立Token: ${e.hasAuthorization ? e.authorizationPreview : '继承默认'}`
         ),
+        '',
+        '可选环境地址 (baseUrlPresets):',
+        ...((apiConfig.baseUrlPresets || []).map((b) => `- [${b.envId}] ${b.name}: ${b.baseUrl}`)),
+        '',
+        '可选网关前缀 (gatewayPrefixPresets):',
+        ...((apiConfig.gatewayPrefixPresets || []).map((g) => `- ${g.name}: ${g.prefix || '(无前缀)'}`)),
+        '',
+        '可选授权码预设 (authPresets):',
+        ...((apiConfig.authPresets || []).length
+          ? apiConfig.authPresets.map(
+              (a) =>
+                `- [${a.id}]${apiConfig.activeAuthPresetId === a.id ? ' ★默认' : ''} ${a.name} (${a.headerName}: ${a.hasValue ? a.valuePreview : '未设置'})${a.remark ? ` — ${a.remark}` : ''}`
+            )
+          : ['- (暂无自定义授权码预设)']),
         '',
         '服务路由配置:',
         ...((apiConfig.serviceProfiles || []).length
@@ -655,6 +669,9 @@ async function runApiCallWithStore(args = {}) {
     showdocItemId,
     workspacePath: args.workspacePath || '',
     urlOrPath,
+    overrideBaseUrl: args.overrideBaseUrl || '',
+    overridePrefix: args.overridePrefix,
+    authPresetId: args.authPresetId || '',
     method: method || 'GET',
     queryParams,
     headers,
@@ -674,6 +691,9 @@ async function runApiCallWithStore(args = {}) {
     envName: resolved.env?.name || '',
     envType: resolved.env?.envType || '',
     profileId: resolved.profile?.id || '',
+    overrideBaseUrl: String(args.overrideBaseUrl || ''),
+    overridePrefix: args.overridePrefix !== undefined ? String(args.overridePrefix) : '__auto__',
+    authPresetId: String(args.authPresetId || '__auto__'),
     method: resolved.method,
     urlOrPath,
     finalUrl: resolved.url,
@@ -700,6 +720,9 @@ server.registerTool(
       method: z.enum(['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD']).optional().default('GET').describe('HTTP method'),
       envId: z.string().optional().default('').describe('Target environment ID, e.g. local, test, or prod'),
       profileId: z.string().optional().default('').describe('Optional service profile ID for baseUrl & gateway prefix routing'),
+      overrideBaseUrl: z.string().optional().default('').describe('Optional explicit base URL override (e.g. http://127.0.0.1:8018)'),
+      overridePrefix: z.string().optional().describe('Optional explicit gateway prefix override ("" for no prefix, "/fmis", "/usermgt-n", etc.)'),
+      authPresetId: z.string().optional().default('').describe('Optional saved DPAPI auth preset ID (from showdoc_list_api_envs), or "__none__"'),
       showdocPageId: z.string().optional().default('').describe('Optional ShowDoc URL or pageId to auto-parse endpoint & request example'),
       endpointIndex: z.number().int().min(0).optional().default(0).describe('Endpoint index when ShowDoc page has multiple APIs'),
       showdocItemId: z.string().optional().default('').describe('Optional ShowDoc itemId for automatic service profile matching'),
@@ -966,10 +989,14 @@ server.registerTool(
     description: 'Persist global DPAPI-encrypted Authorization token, multi-environment configs (local/test/prod/custom), and service routing profiles.',
     inputSchema: {
       activeEnvId: z.string().optional(),
+      activeAuthPresetId: z.string().optional(),
       defaultAuthorization: z.string().optional(),
       clearDefaultAuthorization: z.boolean().optional(),
       timeoutMs: z.number().optional(),
       environments: z.array(z.any()).optional(),
+      baseUrlPresets: z.array(z.any()).optional(),
+      gatewayPrefixPresets: z.array(z.any()).optional(),
+      authPresets: z.array(z.any()).optional(),
       serviceProfiles: z.array(z.any()).optional(),
     },
     _meta: APP_ONLY_META,
@@ -1032,6 +1059,9 @@ server.registerTool(
       method: z.string().optional().default('GET'),
       envId: z.string().optional().default(''),
       profileId: z.string().optional().default(''),
+      overrideBaseUrl: z.string().optional().default(''),
+      overridePrefix: z.string().optional(),
+      authPresetId: z.string().optional().default(''),
       showdocItemId: z.string().optional().default(''),
       workspacePath: z.string().optional().default(''),
       queryParams: z.record(z.string(), z.string()).optional(),

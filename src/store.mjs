@@ -247,6 +247,7 @@ export class ShowDocStore {
   getDefaultApiConfig() {
     return {
       activeEnvId: 'test',
+      activeAuthPresetId: '',
       defaultAuthorizationEnc: '',
       timeoutMs: 20000,
       environments: [
@@ -278,6 +279,13 @@ export class ShowDocStore {
           extraHeaders: {},
         },
       ],
+      baseUrlPresets: [
+        { id: 'local-default', name: '本地默认服务', envId: 'local', baseUrl: 'http://127.0.0.1:8080' },
+      ],
+      gatewayPrefixPresets: [
+        { id: 'none', name: '无前缀（本地直连）', prefix: '' },
+      ],
+      authPresets: [],
       serviceProfiles: [],
       updatedAt: null,
     };
@@ -293,6 +301,11 @@ export class ShowDocStore {
       ...def,
       ...raw,
       environments: Array.isArray(raw.environments) && raw.environments.length ? raw.environments : def.environments,
+      baseUrlPresets: Array.isArray(raw.baseUrlPresets) ? raw.baseUrlPresets : def.baseUrlPresets,
+      gatewayPrefixPresets: Array.isArray(raw.gatewayPrefixPresets) && raw.gatewayPrefixPresets.length
+        ? raw.gatewayPrefixPresets
+        : def.gatewayPrefixPresets,
+      authPresets: Array.isArray(raw.authPresets) ? raw.authPresets : [],
       serviceProfiles: Array.isArray(raw.serviceProfiles) ? raw.serviceProfiles : [],
     };
   }
@@ -311,6 +324,7 @@ export class ShowDocStore {
     };
     return {
       activeEnvId: raw.activeEnvId || raw.environments[0]?.id || 'test',
+      activeAuthPresetId: String(raw.activeAuthPresetId || ''),
       hasDefaultAuthorization: Boolean(raw.defaultAuthorizationEnc),
       defaultAuthorizationPreview: mask(raw.defaultAuthorizationEnc),
       timeoutMs: Number(raw.timeoutMs || 20000),
@@ -323,6 +337,25 @@ export class ShowDocStore {
         authorizationPreview: mask(e.authorizationEnc),
         hasCookie: Boolean(e.cookieEnc),
         extraHeaders: e.extraHeaders && typeof e.extraHeaders === 'object' ? e.extraHeaders : {},
+      })),
+      baseUrlPresets: (raw.baseUrlPresets || []).map((b) => ({
+        id: String(b.id || ''),
+        name: String(b.name || b.baseUrl || ''),
+        envId: String(b.envId || 'custom'),
+        baseUrl: String(b.baseUrl || ''),
+      })),
+      gatewayPrefixPresets: (raw.gatewayPrefixPresets || []).map((g) => ({
+        id: String(g.id || ''),
+        name: String(g.name || g.prefix || '无前缀'),
+        prefix: String(g.prefix ?? ''),
+      })),
+      authPresets: (raw.authPresets || []).map((a) => ({
+        id: String(a.id || ''),
+        name: String(a.name || a.id || ''),
+        headerName: String(a.headerName || 'Authorization'),
+        hasValue: Boolean(a.valueEnc),
+        valuePreview: mask(a.valueEnc),
+        remark: String(a.remark || ''),
       })),
       serviceProfiles: (raw.serviceProfiles || []).map((p) => {
         const publicTargets = {};
@@ -356,6 +389,7 @@ export class ShowDocStore {
     const dec = (enc) => (enc ? unprotectSecret(enc) : '');
     return {
       activeEnvId: raw.activeEnvId || raw.environments[0]?.id || 'test',
+      activeAuthPresetId: String(raw.activeAuthPresetId || ''),
       defaultAuthorization: dec(raw.defaultAuthorizationEnc),
       timeoutMs: Number(raw.timeoutMs || 20000),
       environments: (raw.environments || []).map((e) => ({
@@ -366,6 +400,24 @@ export class ShowDocStore {
         authorization: dec(e.authorizationEnc),
         cookie: dec(e.cookieEnc),
         extraHeaders: e.extraHeaders && typeof e.extraHeaders === 'object' ? e.extraHeaders : {},
+      })),
+      baseUrlPresets: (raw.baseUrlPresets || []).map((b) => ({
+        id: String(b.id || ''),
+        name: String(b.name || b.baseUrl || ''),
+        envId: String(b.envId || 'custom'),
+        baseUrl: String(b.baseUrl || ''),
+      })),
+      gatewayPrefixPresets: (raw.gatewayPrefixPresets || []).map((g) => ({
+        id: String(g.id || ''),
+        name: String(g.name || g.prefix || '无前缀'),
+        prefix: String(g.prefix ?? ''),
+      })),
+      authPresets: (raw.authPresets || []).map((a) => ({
+        id: String(a.id || ''),
+        name: String(a.name || a.id || ''),
+        headerName: String(a.headerName || 'Authorization'),
+        value: dec(a.valueEnc),
+        remark: String(a.remark || ''),
       })),
       serviceProfiles: (raw.serviceProfiles || []).map((p) => {
         const targets = {};
@@ -395,6 +447,7 @@ export class ShowDocStore {
     const prev = this.getRawApiConfig();
     const prevEnvMap = new Map((prev.environments || []).map((e) => [e.id, e]));
     const prevProfileMap = new Map((prev.serviceProfiles || []).map((p) => [p.id, p]));
+    const prevAuthMap = new Map((prev.authPresets || []).map((a) => [a.id, a]));
 
     let nextDefaultAuthEnc = prev.defaultAuthorizationEnc || '';
     if (patch.clearDefaultAuthorization) {
@@ -426,6 +479,53 @@ export class ShowDocStore {
             authorizationEnc: authEnc,
             cookieEnc,
             extraHeaders: e.extraHeaders && typeof e.extraHeaders === 'object' ? e.extraHeaders : (old.extraHeaders || {}),
+          };
+        });
+    }
+
+    let nextBaseUrlPresets = prev.baseUrlPresets || [];
+    if (Array.isArray(patch.baseUrlPresets)) {
+      nextBaseUrlPresets = patch.baseUrlPresets
+        .filter((b) => b && String(b.baseUrl || '').trim())
+        .map((b, idx) => ({
+          id: String(b.id || `url-${idx + 1}`).trim(),
+          name: String(b.name || b.baseUrl || '').trim(),
+          envId: String(b.envId || 'custom').trim(),
+          baseUrl: String(b.baseUrl || '').trim().replace(/\/+$/, ''),
+        }));
+    }
+
+    let nextGatewayPrefixes = prev.gatewayPrefixPresets || [];
+    if (Array.isArray(patch.gatewayPrefixPresets)) {
+      nextGatewayPrefixes = patch.gatewayPrefixPresets
+        .filter((g) => g && (g.id || g.name || g.prefix !== undefined))
+        .map((g, idx) => {
+          let p = String(g.prefix ?? '').trim().replace(/\/+$/, '');
+          if (p && !p.startsWith('/')) p = `/${p}`;
+          return {
+            id: String(g.id || (p ? p.replace(/^\/+/, '') : `pre-${idx + 1}`)).trim(),
+            name: String(g.name || (p || '无前缀')).trim(),
+            prefix: p,
+          };
+        });
+    }
+
+    let nextAuthPresets = prev.authPresets || [];
+    if (Array.isArray(patch.authPresets)) {
+      nextAuthPresets = patch.authPresets
+        .filter((a) => a && String(a.id || a.name || '').trim())
+        .map((a, idx) => {
+          const id = String(a.id || `auth-${idx + 1}`).trim();
+          const old = prevAuthMap.get(id) || {};
+          let valEnc = old.valueEnc || '';
+          if (a.clearValue) valEnc = '';
+          else if (typeof a.value === 'string' && a.value.trim()) valEnc = protectSecret(a.value.trim());
+          return {
+            id,
+            name: String(a.name || id).trim(),
+            headerName: String(a.headerName || old.headerName || 'Authorization').trim() || 'Authorization',
+            valueEnc: valEnc,
+            remark: String(a.remark ?? old.remark ?? '').trim(),
           };
         });
     }
@@ -488,11 +588,20 @@ export class ShowDocStore {
         ? prev.activeEnvId
         : nextEnvs[0]?.id || 'test';
 
+    const activeAuthPresetId =
+      patch.activeAuthPresetId !== undefined
+        ? String(patch.activeAuthPresetId || '').trim()
+        : String(prev.activeAuthPresetId || '');
+
     const next = {
       activeEnvId,
+      activeAuthPresetId,
       defaultAuthorizationEnc: nextDefaultAuthEnc,
       timeoutMs: Math.min(120000, Math.max(1000, Number(patch.timeoutMs || prev.timeoutMs || 20000))),
       environments: nextEnvs,
+      baseUrlPresets: nextBaseUrlPresets,
+      gatewayPrefixPresets: nextGatewayPrefixes,
+      authPresets: nextAuthPresets,
       serviceProfiles: nextProfiles,
       updatedAt: new Date().toISOString(),
     };
