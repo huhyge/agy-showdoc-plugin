@@ -261,6 +261,10 @@ async function build() {
       font-family: var(--mono); font-size: 11.5px; color: var(--fg-2); word-break: break-all; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
     }
     .resolved-preview strong { color: var(--fg-1); }
+    .path-vars-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px; border: 1px solid var(--bd-1); border-radius: 6px; background: var(--bg-2); }
+    .path-vars-label { font-size: 11px; font-weight: 700; color: var(--fg-2); }
+    .path-var-chip { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--fg-1); }
+    .path-var-input { width: 110px; height: 24px; padding: 2px 6px; font-size: 11.5px; }
     .code-ep-item {
       width: 100%; border: 1px solid transparent; background: transparent; text-align: left;
       padding: 6px 8px; border-radius: 6px; cursor: pointer; display: flex; flex-direction: column; gap: 2px;

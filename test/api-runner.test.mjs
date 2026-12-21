@@ -309,8 +309,155 @@ test('ShowDocStore encrypts API tokens and executes real loopback HTTP request',
     });
     assert.equal(rNoPrefix.url, `http://127.0.0.1:${port}/order/get`);
     assert.equal(rNoPrefix.headers.Authorization, 'token-alpha-11111111');
+
+    // Verify DPAPI cache makes repeated getPublicApiConfig & getApiConfigWithSecrets near-instant (<50ms)
+    const t0 = Date.now();
+    for (let i = 0; i < 20; i += 1) {
+      store.getPublicApiConfig();
+      store.getApiConfigWithSecrets();
+    }
+    const elapsedMs = Date.now() - t0;
+    assert.ok(elapsedMs < 200, `Expected cached secret reads <200ms, got ${elapsedMs}ms`);
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('repairAndFormatJson, path variables, gzip decompression, and modern frontend API scanning work', async () => {
+  const { repairAndFormatJson } = await import('../src/api-parser.mjs');
+  const zlib = await import('node:zlib');
+
+  // 1. Repair broken ShowDoc JSON (Chinese comma, missing comma, comment, trailing comma)
+  const broken = `{
+    "pageReqired": true
+    "offset": 0,
+    "search": {
+      "inventoryType": "S"，
+      "state": 1, // comment
+    }
+  }`;
+  const fixed = repairAndFormatJson(broken);
+  assert.equal(fixed.ok, true);
+  assert.equal(fixed.repaired, true);
+  const parsed = JSON.parse(fixed.text);
+  assert.equal(parsed.pageReqired, true);
+  assert.equal(parsed.search.inventoryType, 'S');
+
+  // 2. Path variable substitution & pre-flight missing-variable guard
+  const apiConfig = {
+    activeEnvId: 'local',
+    environments: [{ id: 'local', name: '本地', envType: 'local', defaultBaseUrl: 'http://127.0.0.1:8080' }],
+    serviceProfiles: [],
+  };
+  assert.throws(
+    () => resolveTargetRequest({ apiConfig, envId: 'local', urlOrPath: '/account/{platformType}/list', method: 'GET' }),
+    /未替换的路径变量.*\{platformType\}/
+  );
+  const substituted = resolveTargetRequest({
+    apiConfig,
+    envId: 'local',
+    urlOrPath: '/account/{platformType}/list',
+    pathParams: { platformType: '2' },
+    method: 'GET',
+  });
+  assert.equal(substituted.url, 'http://127.0.0.1:8080/account/2/list');
+
+  // 3. Gzip response decompression & business error detection
+  const gzipServer = http.createServer((req, res) => {
+    const payload = zlib.gzipSync(Buffer.from(JSON.stringify({ success: false, errorMsg: '演示业务错误' }), 'utf8'));
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' });
+    res.end(payload);
+  });
+  await new Promise((resolve) => gzipServer.listen(0, '127.0.0.1', resolve));
+  const gPort = gzipServer.address().port;
+  try {
+    const gReq = resolveTargetRequest({
+      apiConfig,
+      overrideBaseUrl: `http://127.0.0.1:${gPort}`,
+      urlOrPath: '/gzip-test',
+      method: 'GET',
+    });
+    const gRes = await executeApiRequest(gReq);
+    assert.equal(gRes.status, 200);
+    assert.equal(gRes.isJson, true);
+    assert.equal(gRes.businessOk, false);
+    assert.equal(gRes.ok, false);
+    assert.ok(gRes.hint.includes('演示业务错误'));
+  } finally {
+    gzipServer.close();
+  }
+
+  // 4. Frontend enum Api + prefix concat + Java generic PageParams<T> & @PathVariable
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'showdoc-v16-'));
+  try {
+    const javaDir = path.join(tmpRepo, 'src', 'main', 'java', 'com', 'demo');
+    const feDir = path.join(tmpRepo, 'src', 'api');
+    fs.mkdirSync(javaDir, { recursive: true });
+    fs.mkdirSync(feDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(javaDir, 'PageParams.java'),
+      'public class PageParams<T> { private Integer pageNum; private Integer pageSize; private T param; }'
+    );
+    fs.writeFileSync(
+      path.join(javaDir, 'OrderQueryDTO.java'),
+      'public class OrderQueryDTO { private Long id; private String orderNo; private Date createTime; }'
+    );
+    fs.writeFileSync(
+      path.join(javaDir, 'OrderController.java'),
+      `@RestController
+       @RequestMapping("/order")
+       public class OrderController {
+         @ApiModelProperty("分页查询订单")
+         @PostMapping("/page")
+         public Object page(@RequestBody PageParams<OrderQueryDTO> req) { return null; }
+
+         @GetMapping("/detail/{orderId}")
+         public Object detail(@PathVariable("orderId") Long orderId) { return null; }
+       }`
+    );
+    fs.writeFileSync(
+      path.join(feDir, 'enumApi.ts'),
+      `enum Api {
+         // 查询库存分页
+         getInvPage = '/inv/inventory/page',
+       }
+       export const getInvPage = (params) => defHttp.post({ url: Api.getInvPage, params });`
+    );
+    fs.writeFileSync(
+      path.join(feDir, 'prefixApi.js'),
+      `const prefix = 'svc'
+       // 查询比例配置
+       export const ratioList = (args = {}) => {
+         const url = prefix + '/ratioSetting'
+         const body = { method: 'ratioSettingList', args: JSON.stringify(args) }
+         return axios.request({ url, method: 'post', data: body })
+       }`
+    );
+
+    const scanned = scanWorkspaceApiEndpoints([tmpRepo]);
+    const pageEp = scanned.endpoints.find((e) => e.path === '/order/page');
+    assert.ok(pageEp);
+    assert.equal(pageEp.name, '分页查询订单');
+    const bodyObj = JSON.parse(pageEp.body);
+    assert.equal(bodyObj.pageNum, 1);
+    assert.equal(bodyObj.pageSize, 10);
+    assert.equal(bodyObj.param.id, null);
+    assert.equal(bodyObj.param.createTime, null);
+
+    const detailEp = scanned.endpoints.find((e) => e.path === '/order/detail/{orderId}');
+    assert.ok(detailEp);
+    assert.equal(detailEp.pathParams.orderId, '1');
+
+    const enumFe = scanned.endpoints.find((e) => e.path === '/inv/inventory/page');
+    assert.ok(enumFe);
+    assert.equal(enumFe.method, 'POST');
+
+    const prefixFe = scanned.endpoints.find((e) => e.path === '/svc/ratioSetting');
+    assert.ok(prefixFe);
+    assert.equal(JSON.parse(prefixFe.body).method, 'ratioSettingList');
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
 });

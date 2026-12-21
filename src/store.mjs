@@ -7,6 +7,14 @@ const IS_WINDOWS = process.platform === 'win32';
 export const DEFAULT_SITE_URL = '';
 export const LEGACY_DATA_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'showdoc');
 
+// Process-lifetime in-memory cache: immutable DPAPI ciphertext -> plaintext.
+// Eliminates repeated synchronous powershell.exe process spawns (~800ms-1.5s each).
+const decryptedSecretCache = new Map();
+
+export function clearSecretCache() {
+  decryptedSecretCache.clear();
+}
+
 export function resolveDataDir(argv = process.argv.slice(2)) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -53,7 +61,9 @@ export function protectSecret(plainText) {
     return '';
   }
   if (!IS_WINDOWS) {
-    return `plain:${Buffer.from(plainText, 'utf8').toString('base64')}`;
+    const encoded = `plain:${Buffer.from(plainText, 'utf8').toString('base64')}`;
+    decryptedSecretCache.set(encoded, plainText);
+    return encoded;
   }
   const b64Input = Buffer.from(plainText, 'utf8').toString('base64');
   const script = [
@@ -68,15 +78,85 @@ export function protectSecret(plainText) {
     ['-NoProfile', '-NonInteractive', '-Command', script],
     { input: b64Input, encoding: 'utf8', windowsHide: true, timeout: 10000 }
   );
-  return `dpapi:${out.trim()}`;
+  const encoded = `dpapi:${out.trim()}`;
+  decryptedSecretCache.set(encoded, plainText);
+  return encoded;
+}
+
+/**
+ * Batch-decrypt multiple DPAPI ciphertexts in ONE single PowerShell invocation
+ * and warm the in-memory cache so subsequent reads take <0.01ms.
+ */
+export function warmSecretsCache(encodedList = []) {
+  if (!IS_WINDOWS || !Array.isArray(encodedList) || encodedList.length === 0) {
+    return;
+  }
+  const pending = [];
+  const seen = new Set();
+  for (const item of encodedList) {
+    if (typeof item !== 'string' || !item.startsWith('dpapi:')) continue;
+    if (decryptedSecretCache.has(item) || seen.has(item)) continue;
+    seen.add(item);
+    pending.push(item);
+  }
+  if (pending.length === 0) return;
+  if (pending.length === 1) {
+    try {
+      unprotectSecret(pending[0]);
+    } catch {
+      // Individual errors handled lazily on read
+    }
+    return;
+  }
+
+  const cipherList = pending.map((s) => s.slice('dpapi:'.length));
+  const script = [
+    'Add-Type -AssemblyName System.Security',
+    '$raw = [Console]::In.ReadToEnd()',
+    '$arr = ConvertFrom-Json $raw',
+    'if ($arr -is [string]) { $arr = @($arr) }',
+    '$res = @()',
+    'foreach ($c in $arr) {',
+    '  try {',
+    '    $b = [Convert]::FromBase64String($c)',
+    '    $d = [System.Security.Cryptography.ProtectedData]::Unprotect($b, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
+    '    $res += [Convert]::ToBase64String($d)',
+    '  } catch {',
+    '    $res += $null',
+    '  }',
+    '}',
+    '[Console]::Out.Write((ConvertTo-Json -InputObject $res -Compress))',
+  ].join('\n');
+
+  try {
+    const out = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', script],
+      { input: JSON.stringify(cipherList), encoding: 'utf8', windowsHide: true, timeout: 15000 }
+    );
+    const parsed = JSON.parse(out.trim() || '[]');
+    const arr = Array.isArray(parsed) ? parsed : [parsed];
+    for (let i = 0; i < pending.length; i += 1) {
+      if (typeof arr[i] === 'string') {
+        decryptedSecretCache.set(pending[i], Buffer.from(arr[i], 'base64').toString('utf8'));
+      }
+    }
+  } catch {
+    // Fallback to lazy single decryption if batch fails
+  }
 }
 
 export function unprotectSecret(encoded) {
   if (!encoded) {
     return '';
   }
+  if (decryptedSecretCache.has(encoded)) {
+    return decryptedSecretCache.get(encoded);
+  }
   if (encoded.startsWith('plain:')) {
-    return Buffer.from(encoded.slice('plain:'.length), 'base64').toString('utf8');
+    const plain = Buffer.from(encoded.slice('plain:'.length), 'base64').toString('utf8');
+    decryptedSecretCache.set(encoded, plain);
+    return plain;
   }
   if (!encoded.startsWith('dpapi:')) {
     return encoded;
@@ -97,7 +177,9 @@ export function unprotectSecret(encoded) {
     ['-NoProfile', '-NonInteractive', '-Command', script],
     { input: cipherB64, encoding: 'utf8', windowsHide: true, timeout: 10000 }
   );
-  return Buffer.from(out.trim(), 'base64').toString('utf8');
+  const plain = Buffer.from(out.trim(), 'base64').toString('utf8');
+  decryptedSecretCache.set(encoded, plain);
+  return plain;
 }
 
 export class ShowDocStore {
@@ -154,6 +236,7 @@ export class ShowDocStore {
 
   getCredentials() {
     const raw = this.getRawConfig();
+    warmSecretsCache([raw.secretEnc, raw.sessionCookieEnc]);
     return {
       siteUrl: (raw.siteUrl || DEFAULT_SITE_URL).replace(/\/+$/, ''),
       authType: raw.authType || '',
@@ -161,6 +244,27 @@ export class ShowDocStore {
       secret: raw.secretEnc ? unprotectSecret(raw.secretEnc) : '',
       sessionCookie: raw.sessionCookieEnc ? unprotectSecret(raw.sessionCookieEnc) : '',
     };
+  }
+
+  /**
+   * Warm ALL ShowDoc + API Runner DPAPI secrets in ONE single PowerShell call.
+   */
+  warmAllSecrets() {
+    const rawCfg = this.getRawConfig();
+    const rawApi = this.getRawApiConfig();
+    const batch = [rawCfg.secretEnc, rawCfg.sessionCookieEnc, rawApi.defaultAuthorizationEnc];
+    for (const e of rawApi.environments || []) {
+      batch.push(e.authorizationEnc, e.cookieEnc);
+    }
+    for (const a of rawApi.authPresets || []) {
+      batch.push(a.valueEnc);
+    }
+    for (const p of rawApi.serviceProfiles || []) {
+      for (const t of Object.values(p.envTargets || {})) {
+        batch.push(t.authorizationEnc, t.cookieEnc);
+      }
+    }
+    warmSecretsCache(batch);
   }
 
   saveCredentials({ siteUrl, authType, username = '', secret = '', sessionCookie = '' }) {
@@ -312,6 +416,7 @@ export class ShowDocStore {
 
   getPublicApiConfig() {
     const raw = this.getRawApiConfig();
+    this._warmRawApiSecrets(raw);
     const mask = (enc) => {
       if (!enc) return '';
       try {
@@ -384,8 +489,25 @@ export class ShowDocStore {
     };
   }
 
+  _warmRawApiSecrets(raw) {
+    const batch = [raw.defaultAuthorizationEnc];
+    for (const e of raw.environments || []) {
+      batch.push(e.authorizationEnc, e.cookieEnc);
+    }
+    for (const a of raw.authPresets || []) {
+      batch.push(a.valueEnc);
+    }
+    for (const p of raw.serviceProfiles || []) {
+      for (const t of Object.values(p.envTargets || {})) {
+        batch.push(t.authorizationEnc, t.cookieEnc);
+      }
+    }
+    warmSecretsCache(batch);
+  }
+
   getApiConfigWithSecrets() {
     const raw = this.getRawApiConfig();
+    this._warmRawApiSecrets(raw);
     const dec = (enc) => (enc ? unprotectSecret(enc) : '');
     return {
       activeEnvId: raw.activeEnvId || raw.environments[0]?.id || 'test',

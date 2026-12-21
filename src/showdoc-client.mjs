@@ -2,6 +2,9 @@ import http from 'node:http';
 import https from 'node:https';
 import { URL, URLSearchParams } from 'node:url';
 
+const keepAliveHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 12, keepAliveMsecs: 30000 });
+const keepAliveHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 12, keepAliveMsecs: 30000 });
+
 export function decodeHtmlEntities(text) {
   if (!text) return '';
   return String(text)
@@ -69,6 +72,7 @@ function sendHttpRequest(urlString, { method = 'POST', form = null, cookie = '',
         method,
         headers,
         timeout: timeoutMs,
+        agent: targetUrl.protocol === 'https:' ? keepAliveHttpsAgent : keepAliveHttpAgent,
       },
       (res) => {
         const chunks = [];

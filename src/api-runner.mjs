@@ -1,6 +1,11 @@
 import http from 'node:http';
 import https from 'node:https';
+import zlib from 'node:zlib';
 import { URL, URLSearchParams } from 'node:url';
+import { repairAndFormatJson } from './api-parser.mjs';
+
+const keepAliveHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 30000 });
+const keepAliveHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 30000 });
 
 export function maskSecretValue(val) {
   const s = String(val || '').trim();
@@ -86,6 +91,7 @@ export function resolveTargetRequest({
   overridePrefix = undefined,
   authPresetId = '',
   method = 'GET',
+  pathParams = {},
   queryParams = {},
   headers = {},
   body = '',
@@ -109,8 +115,20 @@ export function resolveTargetRequest({
   const hasExplicitPrefix = overridePrefix !== undefined && overridePrefix !== null && overridePrefix !== '__auto__';
   let finalUrlStr = '';
 
+  const applyPathVars = (str) => {
+    let out = String(str || '');
+    if (pathParams && typeof pathParams === 'object') {
+      for (const [k, v] of Object.entries(pathParams)) {
+        if (!k || v === undefined || v === null || String(v).trim() === '') continue;
+        const encoded = encodeURIComponent(String(v).trim());
+        out = out.replace(new RegExp(`\\{${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\}`, 'g'), encoded);
+      }
+    }
+    return out;
+  };
+
   if (/^https?:\/\//i.test(rawInput)) {
-    finalUrlStr = rawInput;
+    finalUrlStr = applyPathVars(rawInput);
   } else {
     const baseUrl = String(explicitBase || envTarget.baseUrl || env?.defaultBaseUrl || '').trim().replace(/\/+$/, '');
     if (!baseUrl) {
@@ -119,7 +137,7 @@ export function resolveTargetRequest({
       );
     }
 
-    let effPath = rawInput || '/';
+    let effPath = applyPathVars(rawInput || '/');
     const knownPrefixes = [
       ...(Array.isArray(envTarget.stripPrefixes) ? envTarget.stripPrefixes : []),
       ...(Array.isArray(apiConfig?.gatewayPrefixPresets)
@@ -150,6 +168,14 @@ export function resolveTargetRequest({
     }
     if (!effPath.startsWith('/')) effPath = `/${effPath}`;
     finalUrlStr = `${baseUrl}${effPath}`;
+  }
+
+  // Pre-flight guard: prevent sending literal `{varName}` -> `%7BvarName%7D` -> 500 error
+  const unresolvedVars = [...finalUrlStr.matchAll(/\{([a-zA-Z_]\w*)\}/g)].map((m) => `{${m[1]}}`);
+  if (unresolvedVars.length > 0) {
+    throw new Error(
+      `请求路径包含未替换的路径变量 ${unresolvedVars.join(', ')}，请先在上方「路径变量」中填入具体值，或直接改写路径后再发送。`
+    );
   }
 
   let parsedUrl;
@@ -245,13 +271,14 @@ export function resolveTargetRequest({
   const hasBody = !['GET', 'HEAD'].includes(upperMethod) && String(body ?? '').length > 0;
   let payloadBuffer = null;
 
+  let normalizedBodyText = hasBody ? String(body) : '';
   if (hasBody) {
     const hasCt = Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'content-type');
     if (bodyType === 'form') {
       if (!hasCt) {
         mergedHeaders['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
       }
-      let formStr = String(body);
+      let formStr = normalizedBodyText;
       try {
         const obj = JSON.parse(formStr);
         if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
@@ -263,17 +290,32 @@ export function resolveTargetRequest({
         // Keep raw form string
       }
       payloadBuffer = Buffer.from(formStr, 'utf8');
+    } else if (bodyType === 'json') {
+      const repaired = repairAndFormatJson(normalizedBodyText);
+      if (!repaired.ok) {
+        throw new Error(
+          '请求体 JSON 格式不合法（可能含中文逗号、缺少逗号或引号未闭合），请点击「修复/格式化 JSON」检查后再发送。'
+        );
+      }
+      normalizedBodyText = repaired.text;
+      if (!hasCt) {
+        mergedHeaders['Content-Type'] = 'application/json; charset=UTF-8';
+      }
+      payloadBuffer = Buffer.from(normalizedBodyText, 'utf8');
     } else {
       if (!hasCt) {
-        mergedHeaders['Content-Type'] = bodyType === 'text' ? 'text/plain; charset=UTF-8' : 'application/json; charset=UTF-8';
+        mergedHeaders['Content-Type'] = 'text/plain; charset=UTF-8';
       }
-      payloadBuffer = Buffer.from(String(body), 'utf8');
+      payloadBuffer = Buffer.from(normalizedBodyText, 'utf8');
     }
     mergedHeaders['Content-Length'] = String(payloadBuffer.length);
   }
 
   if (!Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'accept')) {
     mergedHeaders.Accept = 'application/json, text/plain, */*';
+  }
+  if (!Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'accept-encoding')) {
+    mergedHeaders['Accept-Encoding'] = 'gzip, deflate';
   }
 
   return {
@@ -284,7 +326,7 @@ export function resolveTargetRequest({
     headers: mergedHeaders,
     authSource,
     payloadBuffer,
-    bodyText: hasBody ? String(body) : '',
+    bodyText: normalizedBodyText,
     bodyType,
   };
 }
@@ -334,6 +376,7 @@ export function executeApiRequest(resolved, { timeoutMs = 20000 } = {}) {
         headers: resolved.headers,
         timeout: timeoutMs,
         rejectUnauthorized: false,
+        agent: targetUrl.protocol === 'https:' ? keepAliveHttpsAgent : keepAliveHttpAgent,
       },
       (res) => {
         const chunks = [];
@@ -352,7 +395,22 @@ export function executeApiRequest(resolved, { timeoutMs = 20000 } = {}) {
 
         res.on('end', () => {
           const durationMs = Date.now() - startedAt;
-          const rawText = Buffer.concat(chunks).toString('utf8');
+          let rawBuf = Buffer.concat(chunks);
+          const contentEncoding = String(res.headers?.['content-encoding'] || '').toLowerCase();
+          if (rawBuf.length > 0 && !truncated) {
+            try {
+              if (contentEncoding.includes('gzip')) {
+                rawBuf = zlib.gunzipSync(rawBuf);
+              } else if (contentEncoding.includes('deflate')) {
+                rawBuf = zlib.inflateSync(rawBuf);
+              } else if (contentEncoding.includes('br') && typeof zlib.brotliDecompressSync === 'function') {
+                rawBuf = zlib.brotliDecompressSync(rawBuf);
+              }
+            } catch {
+              // Keep raw buffer if server mislabeled encoding
+            }
+          }
+          const rawText = rawBuf.toString('utf8');
           let parsedJson = null;
           let prettyBody = rawText;
           let isJson = false;
@@ -366,19 +424,52 @@ export function executeApiRequest(resolved, { timeoutMs = 20000 } = {}) {
 
           const status = res.statusCode || 0;
           const location = res.headers?.location ? String(res.headers.location) : '';
+          const serverMsg =
+            parsedJson && typeof parsedJson === 'object'
+              ? String(parsedJson.errorMsg || parsedJson.reason || parsedJson.msg || parsedJson.message || '').trim()
+              : '';
+          let businessOk = true;
           let hint = '';
           if (status >= 300 && status < 400 && /login/i.test(location)) {
-            hint = `服务端返回 ${status} 重定向到登录页 (${location})，通常表示当前环境的 Authorization 或 Cookie 未被该服务认可，请检查服务对应的 Token/Cookie 配置。`;
+            businessOk = false;
+            hint = `服务端返回 ${status} 重定向到登录页 (${location})，当前授权码或 Cookie 未被该服务认可，请切换「🔑 授权码」预设。`;
           } else if (status === 401 || status === 403) {
-            hint = `服务端返回 HTTP ${status} 鉴权拒绝，请确认当前环境使用的 Authorization Token 是否有效或具备接口权限。`;
+            businessOk = false;
+            hint = `服务端返回 HTTP ${status} 鉴权拒绝${serverMsg ? `（${serverMsg}）` : ''}，请在「🔑 授权码」下拉框切换其他 Token 预设或检查权限。`;
+          } else if (status === 404) {
+            businessOk = false;
+            hint = `HTTP 404 接口不存在：请核对「🌐 环境地址」和「🔀 网关前缀」（确认是否缺少或多余服务前缀），或检查该 ShowDoc 文档路径是否已迁移。`;
+          } else if (status === 405) {
+            businessOk = false;
+            hint = `HTTP 405 请求方法不支持：当前使用 ${resolved.method}，请尝试切换为 ${resolved.method === 'GET' ? 'POST' : 'GET'}。`;
+          } else if (status === 400) {
+            businessOk = false;
+            hint = `HTTP 400 参数校验/反序列化失败${serverMsg ? `：${serverMsg}` : '，请检查 Body JSON 字段类型或必填参数。'}`;
+          } else if (status >= 500) {
+            businessOk = false;
+            hint = `HTTP ${status} 服务端异常${serverMsg ? `：${serverMsg}` : '（可能是必填业务参数缺失、日期格式或测试库数据不满足条件）'}`;
+          } else if (
+            status >= 200 &&
+            status < 300 &&
+            parsedJson &&
+            typeof parsedJson === 'object' &&
+            (parsedJson.success === false ||
+              (typeof parsedJson.code === 'number' && parsedJson.code >= 400) ||
+              parsedJson.code === '500')
+          ) {
+            businessOk = false;
+            if (serverMsg) {
+              hint = `业务返回失败：${serverMsg}`;
+            }
           }
 
           resolve({
-            ok: status >= 200 && status < 400 && !/login/i.test(location),
+            ok: status >= 200 && status < 400 && !/login/i.test(location) && businessOk,
+            businessOk,
             status,
             statusText: res.statusMessage || '',
             durationMs,
-            sizeBytes: totalBytes,
+            sizeBytes: rawBuf.length,
             truncated,
             isJson,
             location,

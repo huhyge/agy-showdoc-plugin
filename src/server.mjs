@@ -20,6 +20,55 @@ const dataDir = resolveDataDir();
 const store = new ShowDocStore(dataDir);
 const updater = new PluginUpdater({ pluginRoot: PLUGIN_ROOT, dataDir, defaultRepo: 'huhyge/agy-showdoc-plugin' });
 
+// Lightweight in-memory TTL caches to avoid repeated ShowDoc network waterfalls & disk scans
+const SESSION_CACHE_TTL_MS = 60_000;
+const SCAN_CACHE_TTL_MS = 60_000;
+const PROJECTS_CACHE_TTL_MS = 30_000;
+
+let showdocMetaCache = { siteUrl: '', viewer: null, items: null, fetchedAt: 0 };
+let agyProjectsCache = { data: null, fetchedAt: 0 };
+const codeScanCache = new Map();
+
+function invalidateShowdocMetaCache() {
+  showdocMetaCache = { siteUrl: '', viewer: null, items: null, fetchedAt: 0 };
+}
+
+function getCachedAgyProjects(force = false) {
+  const now = Date.now();
+  if (!force && agyProjectsCache.data && now - agyProjectsCache.fetchedAt < PROJECTS_CACHE_TTL_MS) {
+    return agyProjectsCache.data;
+  }
+  const data = listAgyProjects();
+  agyProjectsCache = { data, fetchedAt: now };
+  return data;
+}
+
+function getCachedScanWorkspace(dirs, { keyword = '', source = 'all', limit = 400, forceRefresh = false } = {}) {
+  const key = `${dirs.join('|')}::${source}`;
+  const now = Date.now();
+  let raw = !forceRefresh ? codeScanCache.get(key) : null;
+  if (!raw || now - raw.fetchedAt >= SCAN_CACHE_TTL_MS) {
+    const full = scanWorkspaceApiEndpoints(dirs, { keyword: '', source, limit: 2000 });
+    raw = { full, fetchedAt: now };
+    codeScanCache.set(key, raw);
+  }
+  const kw = String(keyword || '').trim().toLowerCase();
+  let list = raw.full.endpoints;
+  if (kw) {
+    const tokens = kw.split(/\s+/).filter(Boolean);
+    list = list.filter((ep) => {
+      const hay = `${ep.method} ${ep.path} ${ep.controller} ${ep.methodName} ${ep.name} ${ep.relFile}`.toLowerCase();
+      return tokens.every((t) => hay.includes(t));
+    });
+  }
+  return {
+    scannedRepos: raw.full.scannedRepos,
+    total: list.length,
+    truncated: list.length > limit,
+    endpoints: list.slice(0, limit),
+  };
+}
+
 function createClient(overrideSiteUrl = '') {
   const creds = store.getCredentials();
   const siteUrl = String(overrideSiteUrl || creds.siteUrl || DEFAULT_SITE_URL).trim().replace(/\/+$/, '');
@@ -55,12 +104,14 @@ function errResult(error, extra = {}) {
   };
 }
 
-async function buildPanelState({ view = 'docs', url = '', itemId = '', pageId = '', keyword = '' } = {}) {
+async function buildPanelState({ view = 'docs', url = '', itemId = '', pageId = '', keyword = '', forceRefresh = false } = {}) {
+  // Warm ALL DPAPI secrets in one single batch PowerShell call (0ms on all subsequent calls)
+  store.warmAllSecrets();
   const publicConfig = store.getPublicConfig();
   const preferences = store.getPreferences();
   const apiConfig = store.getPublicApiConfig();
   const apiHistory = store.getApiHistory();
-  const agyProjects = listAgyProjects();
+  const agyProjects = getCachedAgyProjects(forceRefresh);
   const ref = url ? parseShowdocRef(url) : { siteUrl: '', itemId: '', pageId: '' };
   const targetSiteUrl = ref.siteUrl || publicConfig.siteUrl || DEFAULT_SITE_URL;
   const targetItemId = String(itemId || ref.itemId || '').trim();
@@ -95,24 +146,40 @@ async function buildPanelState({ view = 'docs', url = '', itemId = '', pageId = 
 
   const client = createClient(targetSiteUrl);
   let viewer = null;
+  let items = [];
   let connected = false;
   let authError = '';
 
-  try {
-    viewer = await client.getUserInfo();
-    connected = true;
-  } catch (err) {
-    authError = err instanceof Error ? err.message : String(err);
-    // Cookie auth for a single project password might fail user/info while still allowing item/page access.
-    connected = publicConfig.authType === 'cookie';
-  }
+  const now = Date.now();
+  const canUseMetaCache =
+    !forceRefresh &&
+    showdocMetaCache.siteUrl === targetSiteUrl &&
+    now - showdocMetaCache.fetchedAt < SESSION_CACHE_TTL_MS &&
+    showdocMetaCache.viewer !== null;
 
-  let items = [];
-  if (viewer) {
-    try {
-      items = await client.listMyItems();
-    } catch {
-      items = [];
+  // Kick off independent requests in parallel
+  const preActiveItemId = targetItemId || preferences.lastItemId || '';
+  const pagePromise = targetPageId ? client.getPageInfo(targetPageId).catch((err) => ({ __err: err })) : null;
+  const earlyCatalogPromise =
+    preActiveItemId && !targetPageId
+      ? client.getItemCatalog(preActiveItemId, keyword || '').catch((err) => ({ __err: err }))
+      : null;
+
+  if (canUseMetaCache) {
+    viewer = showdocMetaCache.viewer;
+    items = showdocMetaCache.items || [];
+    connected = true;
+  } else {
+    const [viewerRes, itemsRes] = await Promise.allSettled([client.getUserInfo(), client.listMyItems()]);
+    if (viewerRes.status === 'fulfilled') {
+      viewer = viewerRes.value;
+      connected = true;
+      items = itemsRes.status === 'fulfilled' ? itemsRes.value : [];
+      showdocMetaCache = { siteUrl: targetSiteUrl, viewer, items, fetchedAt: Date.now() };
+    } else {
+      authError = viewerRes.reason instanceof Error ? viewerRes.reason.message : String(viewerRes.reason);
+      connected = publicConfig.authType === 'cookie';
+      items = itemsRes.status === 'fulfilled' ? itemsRes.value : [];
     }
   }
 
@@ -120,14 +187,15 @@ async function buildPanelState({ view = 'docs', url = '', itemId = '', pageId = 
   let selectedPage = null;
   let pageError = '';
 
-  if (targetPageId) {
-    try {
-      selectedPage = await client.getPageInfo(targetPageId);
+  if (pagePromise) {
+    const pRes = await pagePromise;
+    if (pRes && pRes.__err) {
+      pageError = pRes.__err instanceof Error ? pRes.__err.message : String(pRes.__err);
+    } else if (pRes) {
+      selectedPage = pRes;
       if (selectedPage.itemId) {
         activeItemId = selectedPage.itemId;
       }
-    } catch (err) {
-      pageError = err instanceof Error ? err.message : String(err);
     }
   }
 
@@ -137,11 +205,18 @@ async function buildPanelState({ view = 'docs', url = '', itemId = '', pageId = 
 
   if (activeItemId) {
     try {
-      catalog = await client.getItemCatalog(activeItemId, keyword || '');
+      if (earlyCatalogPromise && activeItemId === preActiveItemId) {
+        const cRes = await earlyCatalogPromise;
+        if (cRes && cRes.__err) throw cRes.__err;
+        catalog = cRes;
+      } else {
+        catalog = await client.getItemCatalog(activeItemId, keyword || '');
+      }
       if (!selectedPage && !targetPageId) {
-        const fallbackPageId = preferences.lastItemId === activeItemId && preferences.lastPageId
-          ? preferences.lastPageId
-          : (catalog.pages[0]?.pageId || '');
+        const fallbackPageId =
+          preferences.lastItemId === activeItemId && preferences.lastPageId
+            ? preferences.lastPageId
+            : catalog?.pages?.[0]?.pageId || '';
         if (fallbackPageId) {
           try {
             selectedPage = await client.getPageInfo(fallbackPageId);
@@ -158,8 +233,9 @@ async function buildPanelState({ view = 'docs', url = '', itemId = '', pageId = 
     }
   }
 
+  let latestPrefs = preferences;
   if (selectedPage) {
-    store.recordRecentPage({
+    latestPrefs = store.recordRecentPage({
       itemId: selectedPage.itemId || activeItemId,
       pageId: selectedPage.pageId,
       title: selectedPage.title,
@@ -185,10 +261,10 @@ async function buildPanelState({ view = 'docs', url = '', itemId = '', pageId = 
     defaultSiteUrl: DEFAULT_SITE_URL,
     pluginVersion: updater.getCurrentVersion(),
     updateInfo: updater.getCachedUpdateInfo(),
-    publicConfig: store.getPublicConfig(),
-    preferences: store.getPreferences(),
-    apiConfig: store.getPublicApiConfig(),
-    apiHistory: store.getApiHistory(),
+    publicConfig,
+    preferences: latestPrefs,
+    apiConfig,
+    apiHistory,
     agyProjects,
     viewer,
     items,
@@ -673,6 +749,7 @@ async function runApiCallWithStore(args = {}) {
     overridePrefix: args.overridePrefix,
     authPresetId: args.authPresetId || '',
     method: method || 'GET',
+    pathParams: args.pathParams && typeof args.pathParams === 'object' ? args.pathParams : {},
     queryParams,
     headers,
     body,
@@ -728,6 +805,7 @@ server.registerTool(
       showdocItemId: z.string().optional().default('').describe('Optional ShowDoc itemId for automatic service profile matching'),
       workspacePath: z.string().optional().default('').describe('Optional local workspace path for automatic service profile matching'),
       queryParams: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional().describe('Optional URL query parameters'),
+      pathParams: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional().describe('Optional URL path variable values for {var} placeholders'),
       headers: z.record(z.string(), z.string()).optional().describe('Optional extra HTTP headers'),
       body: z.string().optional().default('').describe('Optional request body string (JSON or form)'),
       bodyType: z.enum(['json', 'form', 'text', 'none']).optional().default('json').describe('Request body encoding type'),
@@ -771,12 +849,77 @@ server.registerTool(
       itemId: z.string().optional(),
       pageId: z.string().optional(),
       keyword: z.string().optional(),
+      forceRefresh: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
   async (args = {}) => {
     const state = await buildPanelState(args || {});
     return okResult('bootstrapped', state);
+  }
+);
+
+server.registerTool(
+  'showdoc_app_load_catalog',
+  {
+    title: 'Fast Load ShowDoc Project Catalog',
+    description: 'Lightweight project switch / catalog keyword search without re-authenticating or rebuilding full panel state.',
+    inputSchema: {
+      itemId: z.string().min(1),
+      keyword: z.string().optional().default(''),
+      autoLoadFirstPage: z.boolean().optional().default(true),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ itemId, keyword = '', autoLoadFirstPage = true }) => {
+    try {
+      const client = createClient();
+      const catalog = await client.getItemCatalog(itemId, keyword || '');
+      let selectedPage = null;
+      let parsedPageEndpoints = [];
+      if (autoLoadFirstPage && !keyword && catalog.pages?.[0]?.pageId) {
+        try {
+          selectedPage = await client.getPageInfo(catalog.pages[0].pageId);
+          parsedPageEndpoints = parseShowDocApiEndpoints(selectedPage.content, selectedPage.title);
+          store.recordRecentPage({
+            itemId: selectedPage.itemId || itemId,
+            pageId: selectedPage.pageId,
+            title: selectedPage.title,
+            itemName: catalog.itemName || '',
+            url: selectedPage.url,
+          });
+        } catch {
+          selectedPage = null;
+        }
+      }
+      return okResult('catalog_loaded', {
+        ok: true,
+        selectedItemId: itemId,
+        keyword: String(keyword || ''),
+        catalog,
+        selectedPage,
+        parsedPageEndpoints,
+        itemPasswordRequired: false,
+        preferences: store.getPreferences(),
+      });
+    } catch (err) {
+      const itemPasswordRequired = Boolean(
+        err && (err.code === 'ITEM_PASSWORD_REQUIRED' || err.errorCode === 10307 || err.errorCode === 10103)
+      );
+      if (itemPasswordRequired) {
+        return okResult('password_required', {
+          ok: true,
+          selectedItemId: itemId,
+          keyword: String(keyword || ''),
+          catalog: null,
+          selectedPage: null,
+          parsedPageEndpoints: [],
+          itemPasswordRequired: true,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return errResult(err);
+    }
   }
 );
 
@@ -844,7 +987,8 @@ server.registerTool(
           secret: '',
           sessionCookie: cleanCookie,
         });
-        const state = await buildPanelState({ view: 'docs' });
+        invalidateShowdocMetaCache();
+        const state = await buildPanelState({ view: 'docs', forceRefresh: true });
         return okResult('cookie_saved', { ...state, message: '已使用 Windows DPAPI 加密保存 Cookie 授权。' });
       }
 
@@ -879,7 +1023,8 @@ server.registerTool(
         secret: effectivePassword,
         sessionCookie: loginRes.sessionCookie || testClient.sessionCookie,
       });
-      const state = await buildPanelState({ view: 'docs' });
+      invalidateShowdocMetaCache();
+      const state = await buildPanelState({ view: 'docs', forceRefresh: true });
       return okResult('account_saved', {
         ...state,
         message: `登录成功，已使用 Windows DPAPI 加密保存授权（${state.viewer?.name || cleanUser}）。`,
@@ -912,7 +1057,8 @@ server.registerTool(
           captchaRequired: res.code === 'CAPTCHA_REQUIRED',
         });
       }
-      const state = await buildPanelState({ view: 'docs', itemId });
+      invalidateShowdocMetaCache();
+      const state = await buildPanelState({ view: 'docs', itemId, forceRefresh: true });
       return okResult('item_unlocked', {
         ...state,
         message: `项目 #${itemId} 已解锁，会话已 DPAPI 加密持久化。`,
@@ -934,7 +1080,8 @@ server.registerTool(
   async () => {
     try {
       store.clearCredentials();
-      const state = await buildPanelState({ view: 'settings' });
+      invalidateShowdocMetaCache();
+      const state = await buildPanelState({ view: 'settings', forceRefresh: true });
       return okResult('logged_out', { ...state, message: '已清除本地保存的 ShowDoc 授权信息。' });
     } catch (err) {
       return errResult(err);
@@ -1026,21 +1173,22 @@ server.registerTool(
       keyword: z.string().optional().default(''),
       source: z.enum(['all', 'java', 'frontend']).optional().default('all'),
       limit: z.number().int().min(1).max(600).optional().default(400),
+      forceRefresh: z.boolean().optional().default(false),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ agyProjectId = '', workspaceDir = '', keyword = '', source = 'all', limit = 400 } = {}) => {
+  async ({ agyProjectId = '', workspaceDir = '', keyword = '', source = 'all', limit = 400, forceRefresh = false } = {}) => {
     try {
       const dirs = [];
       if (workspaceDir.trim()) dirs.push(workspaceDir.trim());
       if (agyProjectId.trim()) {
-        const proj = listAgyProjects().find((p) => p.id === agyProjectId.trim());
+        const proj = getCachedAgyProjects().find((p) => p.id === agyProjectId.trim());
         if (proj) dirs.push(...proj.folders);
       }
       if (dirs.length === 0) {
         return okResult('empty', { ok: true, scannedRepos: [], total: 0, truncated: false, endpoints: [] });
       }
-      const scanned = scanWorkspaceApiEndpoints(dirs, { keyword, source, limit });
+      const scanned = getCachedScanWorkspace(dirs, { keyword, source, limit, forceRefresh: Boolean(forceRefresh) });
       return okResult('scanned', { ok: true, ...scanned });
     } catch (err) {
       return errResult(err);
@@ -1065,6 +1213,7 @@ server.registerTool(
       showdocItemId: z.string().optional().default(''),
       workspacePath: z.string().optional().default(''),
       queryParams: z.record(z.string(), z.string()).optional(),
+      pathParams: z.record(z.string(), z.string()).optional(),
       headers: z.record(z.string(), z.string()).optional(),
       body: z.string().optional().default(''),
       bodyType: z.enum(['json', 'form', 'text', 'none']).optional().default('json'),

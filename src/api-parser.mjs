@@ -45,20 +45,73 @@ function joinPaths(base, sub) {
   return `${left}/${b}`;
 }
 
-function tryFormatJson(raw) {
+/**
+ * Best-effort repair & pretty-format for ShowDoc / user JSON snippets
+ * (handles comments, Chinese full-width commas/quotes, missing line-end commas, trailing commas).
+ */
+export function repairAndFormatJson(raw) {
   const text = String(raw || '').trim();
-  if (!text) return '';
+  if (!text) return { ok: true, text: '', repaired: false };
   try {
-    return JSON.stringify(JSON.parse(text), null, 2);
+    return { ok: true, text: JSON.stringify(JSON.parse(text), null, 2), repaired: false };
   } catch {
-    // Try stripping single-line JS comments from doc JSON examples
-    try {
-      const stripped = text.replace(/^\s*\/\/.*$/gm, '').replace(/,\s*([}\]])/g, '$1');
-      return JSON.stringify(JSON.parse(stripped), null, 2);
-    } catch {
-      return text;
+    // Attempt safe repairs
+  }
+
+  let s = text
+    // Strip BOM and zero-width chars
+    .replace(/^\uFEFF/, '')
+    // Strip single-line // comments that are not inside URLs (http://)
+    .replace(/(^|[^:])\/\/.*$/gm, '$1')
+    // Strip /* ... */ block comments
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    // Replace Chinese full-width quotes/commas/colons around JSON syntax
+    .replace(/[“”]/g, '"')
+    .replace(/，(\s*["}\]])/g, ',$1')
+    .replace(/(["0-9a-zA-Z}\]])\s*，/g, '$1,')
+    .replace(/("\s*)：/g, '$1:')
+    // Fix ShowDoc return-example style leading hyphens like -"rows": [
+    .replace(/^(\s*)-(\s*["{\[])/gm, '$1$2')
+    // Insert missing comma between value on one line and next "key": on the next line
+    .replace(/(["0-9}\]]|\btrue\b|\bfalse\b|\bnull\b)[ \t]*\r?\n([ \t]*"[^"\n]+"\s*:)/g, '$1,\n$2')
+    // Remove trailing commas before } or ]
+    .replace(/,\s*([}\]])/g, '$1');
+
+  try {
+    return { ok: true, text: JSON.stringify(JSON.parse(s), null, 2), repaired: true };
+  } catch {
+    // Try single-quoted JSON keys/values as last resort (only if outer looks like object/array)
+    if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
+      try {
+        const sq = s
+          .replace(/([{,\[][\s]*)'([^'\\]+)'(\s*:)/g, '$1"$2"$3')
+          .replace(/(:\s*)'([^'\\]*)'/g, '$1"$2"');
+        return { ok: true, text: JSON.stringify(JSON.parse(sq), null, 2), repaired: true };
+      } catch {
+        // Still unparseable
+      }
+    }
+    return { ok: false, text, repaired: false };
+  }
+}
+
+function tryFormatJson(raw) {
+  return repairAndFormatJson(raw).text;
+}
+
+export function extractPathParamNames(pathStr) {
+  const names = [];
+  const seen = new Set();
+  const s = String(pathStr || '');
+  const braceRe = /\{([a-zA-Z_]\w*)\}/g;
+  let m;
+  while ((m = braceRe.exec(s)) !== null) {
+    if (!seen.has(m[1])) {
+      seen.add(m[1]);
+      names.push(m[1]);
     }
   }
+  return names;
 }
 
 function parseCurlSnippet(curlText) {
@@ -306,12 +359,18 @@ function parseSingleShowDocSection(sectionText, fallbackName, index) {
   const headingMatch = text.match(/^\s*#{1,3}\s+(.+)$/m);
   const name = (headingMatch ? headingMatch[1].trim() : fallbackName) || `接口 ${index + 1}`;
 
+  const pathParams = {};
+  for (const pn of extractPathParamNames(endpointPath)) {
+    pathParams[pn] = '';
+  }
+
   return {
     id: `sd-${index}-${method}-${endpointPath}`,
     name,
     method,
     path: endpointPath,
     rawExampleUrl,
+    pathParams,
     queryParams,
     headers,
     body,
@@ -392,7 +451,7 @@ function extractAnnotationPaths(annBody) {
   return quoted.length > 0 ? quoted : [''];
 }
 
-function extractRequestMappingMethod(annName, annBody) {
+function extractRequestMappingMethod(annName, annBody, methodName = '', hasRequestBody = false) {
   switch (annName) {
     case 'GetMapping':
       return 'GET';
@@ -406,16 +465,20 @@ function extractRequestMappingMethod(annName, annBody) {
       return 'PATCH';
     default: {
       const m = String(annBody || '').match(/RequestMethod\.(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)/i);
-      return m ? m[1].toUpperCase() : 'POST';
+      if (m) return m[1].toUpperCase();
+      if (!hasRequestBody && /^(?:get|select|query|list|find|search|load|down|export|check|count|detail|info|init)/i.test(methodName)) {
+        return 'GET';
+      }
+      return 'POST';
     }
   }
 }
 
 function extractPrecedingDocSummary(lines, startLineIdx) {
-  // Walk upward through annotations and comments to find @ApiOperation or Javadoc first line
+  // Walk upward through annotations and comments to find @ApiOperation, @ApiModelProperty, or Javadoc first line
   for (let i = startLineIdx; i >= Math.max(0, startLineIdx - 25); i -= 1) {
     const line = lines[i].trim();
-    const apiOp = line.match(/@ApiOperation\s*\((?:[^)]*value\s*=\s*)?"([^"]+)"/);
+    const apiOp = line.match(/@(?:ApiOperation|ApiModelProperty)\s*\((?:[^)]*value\s*=\s*)?"([^"]+)"/);
     if (apiOp) return apiOp[1].trim();
     if (line.endsWith('*/')) {
       for (let j = i; j >= Math.max(0, i - 18); j -= 1) {
@@ -446,7 +509,7 @@ function extractPrecedingDocSummary(lines, startLineIdx) {
   return '';
 }
 
-function sampleValueForJavaType(typeName, dtoIndex, depth = 0) {
+function sampleValueForJavaType(typeName, dtoIndex, depth = 0, dtoCache = null, fieldName = '') {
   const clean = String(typeName || '').trim();
   if (!clean) return '';
 
@@ -454,33 +517,70 @@ function sampleValueForJavaType(typeName, dtoIndex, depth = 0) {
   const listMatch = clean.match(/^(?:List|Set|Collection|ArrayList)<(.+)>$/);
   if (listMatch) {
     if (depth >= 2) return [];
-    const inner = sampleValueForJavaType(listMatch[1].trim(), dtoIndex, depth + 1);
+    const inner = sampleValueForJavaType(listMatch[1].trim(), dtoIndex, depth + 1, dtoCache, '');
     return [inner];
   }
   if (clean.endsWith('[]')) {
     if (depth >= 2) return [];
-    return [sampleValueForJavaType(clean.slice(0, -2), dtoIndex, depth + 1)];
+    return [sampleValueForJavaType(clean.slice(0, -2), dtoIndex, depth + 1, dtoCache, '')];
   }
   if (/^(?:Map|HashMap)<.+>$/.test(clean) || clean === 'Map' || clean === 'JSONObject') {
     return {};
   }
   if (/^(?:String|CharSequence|Character|char)$/.test(clean)) return '';
-  if (/^(?:Integer|int|Long|long|Short|short|Byte|byte)$/.test(clean)) return 0;
+  if (/^(?:Integer|int|Long|long|Short|short|Byte|byte)$/.test(clean)) {
+    const fn = String(fieldName || '').toLowerCase();
+    if (fn === 'pagenum' || fn === 'pageno' || fn === 'current' || fn === 'page') return 1;
+    if (fn === 'pagesize' || fn === 'size' || fn === 'limit') return 10;
+    if (fn === 'offset') return 0;
+    if (fn === 'id') return null;
+    return 0;
+  }
   if (/^(?:BigDecimal|Double|double|Float|float|Number)$/.test(clean)) return 0;
   if (/^(?:Boolean|boolean)$/.test(clean)) return false;
-  if (/^(?:LocalDate)$/.test(clean)) return '2026-12-21';
-  if (/^(?:Date|LocalDateTime|Timestamp)$/.test(clean)) return '2026-12-21 00:00:00';
-  if (/^(?:Object|\?)$/.test(clean)) return '';
+  // Use null for Date/LocalDateTime/Timestamp by default so Jackson doesn't throw 500 format errors
+  if (/^(?:LocalDate|Date|LocalDateTime|Timestamp)$/.test(clean)) return null;
+  if (/^(?:Object|\?)$/.test(clean)) return null;
+
+  // Generic wrapper DTO like PageParams<ApplyAccountDTO> or BaseReq<FooDTO>
+  const genericMatch = clean.match(/^([A-Z]\w*)<(.+)>$/);
+  if (genericMatch && depth < 2 && dtoIndex && dtoIndex.has(genericMatch[1])) {
+    const wrapper = { ...buildDtoSampleObject(dtoIndex.get(genericMatch[1]), dtoIndex, depth + 1, dtoCache) };
+    const innerSample = sampleValueForJavaType(genericMatch[2].trim(), dtoIndex, depth + 1, dtoCache, '');
+    // Replace generic T placeholder fields (usually null or {}) inside wrapper
+    let injected = false;
+    for (const [k, v] of Object.entries(wrapper)) {
+      if (v === null && /param|data|search|body|query|condition|entity|dto|vo|item/i.test(k)) {
+        wrapper[k] = innerSample;
+        injected = true;
+        break;
+      }
+    }
+    if (!injected) {
+      for (const [k, v] of Object.entries(wrapper)) {
+        if (v === null && !/time|date/i.test(k)) {
+          wrapper[k] = innerSample;
+          break;
+        }
+      }
+    }
+    return wrapper;
+  }
 
   if (depth < 2 && dtoIndex && dtoIndex.has(clean)) {
-    return buildDtoSampleObject(dtoIndex.get(clean), dtoIndex, depth + 1);
+    return buildDtoSampleObject(dtoIndex.get(clean), dtoIndex, depth + 1, dtoCache);
   }
   return {};
 }
 
-function buildDtoSampleObject(javaFilePath, dtoIndex, depth = 0) {
+function buildDtoSampleObject(javaFilePath, dtoIndex, depth = 0, dtoCache = null) {
+  if (!javaFilePath) return {};
+  const cacheKey = `${javaFilePath}::${depth}`;
+  if (dtoCache && dtoCache.has(cacheKey)) {
+    return structuredClone(dtoCache.get(cacheKey));
+  }
   const obj = {};
-  if (!javaFilePath || !fs.existsSync(javaFilePath)) return obj;
+  if (!fs.existsSync(javaFilePath)) return obj;
   let content;
   try {
     content = fs.readFileSync(javaFilePath, 'utf8');
@@ -491,7 +591,7 @@ function buildDtoSampleObject(javaFilePath, dtoIndex, depth = 0) {
   // Resolve simple superclass fields (e.g. BasePageDTO)
   const extMatch = content.match(/class\s+\w+\s+extends\s+([A-Z]\w*)/);
   if (extMatch && depth < 1 && dtoIndex && dtoIndex.has(extMatch[1])) {
-    Object.assign(obj, buildDtoSampleObject(dtoIndex.get(extMatch[1]), dtoIndex, depth + 1));
+    Object.assign(obj, buildDtoSampleObject(dtoIndex.get(extMatch[1]), dtoIndex, depth + 1, dtoCache));
   }
 
   const fieldRe = /private\s+(?!static\b|final\b)([A-Za-z0-9_<>, ?\[\]]+?)\s+([a-zA-Z_]\w*)\s*(?:=[^;]*)?;/g;
@@ -501,8 +601,16 @@ function buildDtoSampleObject(javaFilePath, dtoIndex, depth = 0) {
     const fType = fm[1].trim();
     const fName = fm[2].trim();
     if (fName === 'serialVersionUID') continue;
-    obj[fName] = sampleValueForJavaType(fType, dtoIndex, depth);
+    // Generic type param T inside wrapper class
+    if (fType === 'T' || fType === 'E') {
+      obj[fName] = null;
+    } else {
+      obj[fName] = sampleValueForJavaType(fType, dtoIndex, depth, dtoCache, fName);
+    }
     count += 1;
+  }
+  if (dtoCache) {
+    dtoCache.set(cacheKey, structuredClone(obj));
   }
   return obj;
 }
@@ -548,7 +656,7 @@ function extractMethodNameAndParams(sig) {
   return null;
 }
 
-function scanJavaControllerFile(filePath, repoDir, dtoIndex) {
+function scanJavaControllerFile(filePath, repoDir, dtoIndex, dtoCache = null) {
   let content;
   try {
     content = fs.readFileSync(filePath, 'utf8');
@@ -596,7 +704,6 @@ function scanJavaControllerFile(filePath, repoDir, dtoIndex) {
     const fullMm = annText.match(mappingRe);
     const annName = fullMm[1];
     const annBody = fullMm[2] || '';
-    const method = extractRequestMappingMethod(annName, annBody);
     const subPaths = extractAnnotationPaths(annBody);
 
     // Find method signature within the next 12 lines
@@ -622,17 +729,30 @@ function scanJavaControllerFile(filePath, repoDir, dtoIndex) {
     methodName = sigMatch.methodName;
     const rawParams = sigMatch.rawParams || '';
 
+    const pathParams = {};
     const queryParams = {};
     let body = '';
     let bodyType = 'none';
 
     // Extract @RequestBody DTO
     const rbMatch = rawParams.match(/@RequestBody(?:\([^)]*\))?\s+(?:@\w+(?:\([^)]*\))?\s+)*([A-Za-z0-9_<>, ?\[\]]+?)\s+\w+/);
+    const method = extractRequestMappingMethod(annName, annBody, methodName, Boolean(rbMatch));
     if (rbMatch) {
       const dtoType = rbMatch[1].trim();
-      const sample = sampleValueForJavaType(dtoType, dtoIndex, 0);
+      const sample = sampleValueForJavaType(dtoType, dtoIndex, 0, dtoCache, '');
       body = JSON.stringify(sample, null, 2);
       bodyType = 'json';
+    }
+
+    // Extract @PathVariable params with type-aware default values
+    const pvRe = /@PathVariable(?:\(([^)]*)\))?\s+(?:@\w+(?:\([^)]*\))?\s+)*([A-Za-z0-9_<>]+)\s+([a-zA-Z_]\w*)/g;
+    let pvm;
+    while ((pvm = pvRe.exec(rawParams)) !== null) {
+      const annArgs = pvm[1] || '';
+      const pNameMatch = annArgs.match(/(?:value|name)\s*=\s*"([^"]+)"/) || annArgs.match(/^\s*"([^"]+)"/);
+      const pName = pNameMatch ? pNameMatch[1] : pvm[3];
+      const pType = pvm[2];
+      pathParams[pName] = /^(?:Integer|int|Long|long|Short|short|Byte|byte)$/.test(pType) ? '1' : '';
     }
 
     // Extract @RequestParam params
@@ -661,10 +781,10 @@ function scanJavaControllerFile(filePath, repoDir, dtoIndex) {
         if (/^(?:String|Integer|int|Long|long|Boolean|boolean|BigDecimal|Double)$/.test(pType)) {
           queryParams[pName] = '';
         } else if (dtoIndex.has(pType)) {
-          const sampleObj = buildDtoSampleObject(dtoIndex.get(pType), dtoIndex, 0);
+          const sampleObj = buildDtoSampleObject(dtoIndex.get(pType), dtoIndex, 0, dtoCache);
           if (method === 'GET') {
             for (const [k, v] of Object.entries(sampleObj).slice(0, 8)) {
-              queryParams[k] = typeof v === 'object' ? '' : String(v);
+              queryParams[k] = v === null || typeof v === 'object' ? '' : String(v);
             }
           } else {
             body = JSON.stringify(sampleObj, null, 2);
@@ -680,6 +800,10 @@ function scanJavaControllerFile(filePath, repoDir, dtoIndex) {
     for (const bp of classBasePaths) {
       for (const sp of subPaths) {
         const fullPath = joinPaths(bp, sp);
+        const epPathParams = { ...pathParams };
+        for (const pn of extractPathParamNames(fullPath)) {
+          if (!(pn in epPathParams)) epPathParams[pn] = '';
+        }
         endpoints.push({
           id: `java:${controllerName}.${methodName}:${method}:${fullPath}`,
           name: summary,
@@ -687,6 +811,7 @@ function scanJavaControllerFile(filePath, repoDir, dtoIndex) {
           methodName,
           method,
           path: fullPath,
+          pathParams: epPathParams,
           queryParams,
           headers: {},
           body,
@@ -717,15 +842,68 @@ function scanFrontendApiFile(filePath, repoDir) {
   const fileName = path.basename(filePath);
   const relFile = path.relative(repoDir, filePath).replace(/\\/g, '/');
 
-  // Pattern 1: axios/request({ url: '...', method: '...' })
+  // Collect file-level string constants (e.g. const prefix = 'fmis')
+  const constMap = new Map();
+  const constRe = /^\s*(?:const|let|var)\s+([a-zA-Z_]\w*)\s*=\s*['"`]([^'"`\n]+)['"`]/;
+  for (const l of lines) {
+    const cm = l.match(constRe);
+    if (cm) constMap.set(cm[1], cm[2]);
+  }
+
+  // Collect TypeScript enum Api { key = '/svc/...' } entries
+  const enumMap = new Map();
+  const enumKeyLine = new Map();
+  const enumBlockRe = /enum\s+([A-Za-z_]\w*)\s*\{([\s\S]*?)\}/g;
+  let eb;
+  while ((eb = enumBlockRe.exec(content)) !== null) {
+    const enumName = eb[1];
+    const bodyLines = eb[2].split(/\r?\n/);
+    const blockStartLine = content.slice(0, eb.index).split(/\r?\n/).length - 1;
+    bodyLines.forEach((bl, offset) => {
+      const kv = bl.match(/^\s*([a-zA-Z_]\w*)\s*=\s*['"`]([^'"`\n]+)['"`]/);
+      if (kv) {
+        enumMap.set(`${enumName}.${kv[1]}`, kv[2]);
+        enumKeyLine.set(`${enumName}.${kv[1]}`, blockStartLine + offset);
+      }
+    });
+  }
+
+  const pushFeEndpoint = ({ method, rawPath, fnName, summary, lineIdx, body = '' }) => {
+    const cleanPath = normalizePath(rawPath);
+    if (!cleanPath || /^https?:\/\//i.test(cleanPath)) return;
+    const pathParams = {};
+    for (const pn of extractPathParamNames(cleanPath)) pathParams[pn] = '';
+    endpoints.push({
+      id: `fe:${relFile}:${lineIdx + 1}:${method}:${cleanPath}:${fnName}`,
+      name: summary || fnName,
+      controller: fileName,
+      methodName: fnName,
+      method,
+      path: cleanPath,
+      pathParams,
+      queryParams: {},
+      headers: {},
+      body: body || (method === 'GET' ? '' : '{}'),
+      bodyType: body || method !== 'GET' ? 'json' : 'none',
+      filePath,
+      relFile,
+      line: lineIdx + 1,
+      repoDir,
+      source: 'frontend',
+    });
+  };
+
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    const urlMatch = line.match(/\burl\s*:\s*['"`]([^'"`$\n]+)['"`]/);
-    if (urlMatch) {
-      const rawPath = urlMatch[1].trim();
-      if (!rawPath || rawPath.startsWith('http://') || rawPath.startsWith('https://')) continue;
+
+    // Pattern 1: url: '/foo/bar'
+    const urlLitMatch = line.match(/\burl\s*:\s*['"`]([^'"`$\n]+)['"`]/);
+    if (urlLitMatch) {
+      const rawPath = urlLitMatch[1].trim();
       const windowText = lines.slice(Math.max(0, i - 3), Math.min(lines.length, i + 6)).join('\n');
-      const mMatch = windowText.match(/\bmethod\s*:\s*['"`](get|post|put|delete|patch)['"`]/i);
+      const mMatch =
+        windowText.match(/\bmethod\s*:\s*['"`](get|post|put|delete|patch)['"`]/i) ||
+        windowText.match(/\b(?:defHttp|axios|http|request)\.(get|post|put|delete|patch)\b/i);
       const method = mMatch ? mMatch[1].toUpperCase() : 'POST';
       const fnMatch = lines
         .slice(Math.max(0, i - 8), i + 1)
@@ -733,25 +911,53 @@ function scanFrontendApiFile(filePath, repoDir) {
         .match(/(?:export\s+(?:const|function)\s+|const\s+)([a-zA-Z_]\w*)/);
       const fnName = fnMatch ? fnMatch[1] : `line_${i + 1}`;
       const summary = extractPrecedingDocSummary(lines, Math.max(0, i - 2)) || fnName;
-      const fullPath = normalizePath(rawPath);
+      pushFeEndpoint({ method, rawPath, fnName, summary, lineIdx: i });
+      continue;
+    }
 
-      endpoints.push({
-        id: `fe:${relFile}:${i + 1}:${method}:${fullPath}`,
-        name: summary,
-        controller: fileName,
-        methodName: fnName,
-        method,
-        path: fullPath,
-        queryParams: {},
-        headers: {},
-        body: method === 'GET' ? '' : '{}',
-        bodyType: method === 'GET' ? 'none' : 'json',
-        filePath,
-        relFile,
-        line: i + 1,
-        repoDir,
-        source: 'frontend',
-      });
+    // Pattern 2: TypeScript enum Api + http client (e.g. defHttp.post({ url: Api.xxx }))
+    const urlEnumMatch = line.match(/\burl\s*:\s*([A-Za-z_]\w*\.[a-zA-Z_]\w*)/);
+    if (urlEnumMatch && enumMap.has(urlEnumMatch[1])) {
+      const rawPath = enumMap.get(urlEnumMatch[1]);
+      const windowText = lines.slice(Math.max(0, i - 3), Math.min(lines.length, i + 4)).join('\n');
+      const mMatch =
+        windowText.match(/\b(?:defHttp|axios|http|request)\.(get|post|put|delete|patch)\b/i) ||
+        windowText.match(/\bmethod\s*:\s*['"`](get|post|put|delete|patch)['"`]/i);
+      const method = mMatch ? mMatch[1].toUpperCase() : 'POST';
+      const fnMatch = lines
+        .slice(Math.max(0, i - 6), i + 1)
+        .join('\n')
+        .match(/(?:export\s+(?:const|function)\s+|const\s+)([a-zA-Z_]\w*)/);
+      const fnName = fnMatch ? fnMatch[1] : urlEnumMatch[1].split('.')[1];
+      const enumLine = enumKeyLine.get(urlEnumMatch[1]);
+      const summary =
+        extractPrecedingDocSummary(lines, Math.max(0, i - 2)) ||
+        (enumLine !== undefined ? extractPrecedingDocSummary(lines, Math.max(0, enumLine - 1)) : '') ||
+        fnName;
+      pushFeEndpoint({ method, rawPath, fnName, summary, lineIdx: i });
+      continue;
+    }
+
+    // Pattern 3: prefix variable + path concat style: const url = prefix + '/endpoint' (+ optional RPC method in body)
+    const concatUrlMatch = line.match(/\b(?:const|let|var)\s+url\s*=\s*([a-zA-Z_]\w*)\s*\+\s*['"`]([^'"`\n]+)['"`]/);
+    if (concatUrlMatch && constMap.has(concatUrlMatch[1])) {
+      const rawPath = joinPaths(constMap.get(concatUrlMatch[1]), concatUrlMatch[2]);
+      const windowText = lines.slice(i, Math.min(lines.length, i + 14)).join('\n');
+      const mMatch = windowText.match(/\bmethod\s*:\s*['"`](get|post|put|delete|patch)['"`]/i);
+      const method = mMatch ? mMatch[1].toUpperCase() : 'POST';
+      const rpcMatch = windowText.match(/\bconst\s+body\s*=\s*\{[\s\S]*?\bmethod\s*:\s*['"`]([^'"`\n]+)['"`]/);
+      const body = rpcMatch
+        ? JSON.stringify({ method: rpcMatch[1], args: '{}' }, null, 2)
+        : method === 'GET'
+        ? ''
+        : '{}';
+      const fnMatch = lines
+        .slice(Math.max(0, i - 5), i + 1)
+        .join('\n')
+        .match(/(?:export\s+(?:const|function)\s+|const\s+)([a-zA-Z_]\w*)/);
+      const fnName = fnMatch ? fnMatch[1] : `line_${i + 1}`;
+      const summary = extractPrecedingDocSummary(lines, Math.max(0, i - 2)) || fnName;
+      pushFeEndpoint({ method, rawPath, fnName, summary, lineIdx: i, body });
     }
   }
 
@@ -773,6 +979,7 @@ export function scanWorkspaceApiEndpoints(workspaceDirs, { keyword = '', source 
     // 1. Java Spring Controllers
     if (source === 'all' || source === 'java') {
       const { index: dtoIndex, javaFiles } = buildJavaClassIndex(dir);
+      const dtoCache = new Map();
       const controllerFiles = javaFiles.filter((f) => {
         const lower = f.toLowerCase();
         return (
@@ -784,7 +991,7 @@ export function scanWorkspaceApiEndpoints(workspaceDirs, { keyword = '', source 
         );
       });
       for (const cf of controllerFiles) {
-        all.push(...scanJavaControllerFile(cf, dir, dtoIndex));
+        all.push(...scanJavaControllerFile(cf, dir, dtoIndex, dtoCache));
       }
     }
 

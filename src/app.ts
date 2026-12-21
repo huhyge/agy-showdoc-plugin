@@ -152,6 +152,7 @@ interface CallableEndpoint {
   method: string;
   path: string;
   rawExampleUrl?: string;
+  pathParams?: Record<string, string>;
   queryParams?: Record<string, string>;
   headers?: Record<string, string>;
   body?: string;
@@ -188,6 +189,7 @@ interface ApiHistoryEntry {
 
 interface ApiExecResult {
   ok: boolean;
+  businessOk?: boolean;
   status: number;
   statusText: string;
   durationMs: number;
@@ -265,6 +267,7 @@ interface RunnerDraft {
   authPresetId: string; // '__auto__', '__none__', '__manual__', or preset.id
   showdocItemId: string;
   workspacePath: string;
+  pathParams: Record<string, string>;
   queryText: string;
   headersText: string;
   bodyText: string;
@@ -275,7 +278,7 @@ interface RunnerDraft {
   sourceLabel: string;
 }
 
-const app = new App({ name: 'ShowDoc & API Workbench', version: '1.5.0' }, {});
+const app = new App({ name: 'ShowDoc & API Workbench', version: '1.6.0' }, {});
 
 let state: PanelState = {
   connected: false,
@@ -355,6 +358,7 @@ let runner: RunnerDraft = {
   authPresetId: '__auto__',
   showdocItemId: '',
   workspacePath: '',
+  pathParams: {},
   queryText: '',
   headersText: '',
   bodyText: '',
@@ -532,6 +536,65 @@ function effectiveRunnerPrefixOverride(): string | undefined {
   return runner.prefixSelection;
 }
 
+function extractPathVarNamesUi(urlOrPath: string): string[] {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  const re = /\{([a-zA-Z_]\w*)\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(String(urlOrPath || ''))) !== null) {
+    if (!seen.has(m[1])) {
+      seen.add(m[1]);
+      names.push(m[1]);
+    }
+  }
+  return names;
+}
+
+function repairJsonInUi(raw: string): { ok: boolean; text: string } {
+  const text = String(raw || '').trim();
+  if (!text) return { ok: true, text: '' };
+  try {
+    return { ok: true, text: JSON.stringify(JSON.parse(text), null, 2) };
+  } catch {
+    // Attempt safe repairs
+  }
+  const s = text
+    .replace(/^\uFEFF/, '')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/[“”]/g, '"')
+    .replace(/，(\s*["}\]])/g, ',$1')
+    .replace(/(["0-9a-zA-Z}\]])\s*，/g, '$1,')
+    .replace(/("\s*)：/g, '$1:')
+    .replace(/^(\s*)-(\s*["{\[])/gm, '$1$2')
+    .replace(/(["0-9}\]]|\btrue\b|\bfalse\b|\bnull\b)[ \t]*\r?\n([ \t]*"[^"\n]+"\s*:)/g, '$1,\n$2')
+    .replace(/,\s*([}\]])/g, '$1');
+  try {
+    return { ok: true, text: JSON.stringify(JSON.parse(s), null, 2) };
+  } catch {
+    if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
+      try {
+        const sq = s
+          .replace(/([{,\[][\s]*)'([^'\\]+)'(\s*:)/g, '$1"$2"$3')
+          .replace(/(:\s*)'([^'\\]*)'/g, '$1"$2"');
+        return { ok: true, text: JSON.stringify(JSON.parse(sq), null, 2) };
+      } catch {
+        // Unparseable
+      }
+    }
+    return { ok: false, text };
+  }
+}
+
+function applyPathVarsForPreview(str: string): string {
+  let out = str;
+  for (const [k, v] of Object.entries(runner.pathParams || {})) {
+    if (!k || !String(v || '').trim()) continue;
+    out = out.replace(new RegExp(`\\{${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\}`, 'g'), encodeURIComponent(String(v).trim()));
+  }
+  return out;
+}
+
 function computeResolvedPreview(): { url: string; authText: string; envType: string; envName: string; profileName: string } {
   const cfg = state.apiConfig;
   const envs = cfg?.environments || [];
@@ -544,7 +607,7 @@ function computeResolvedPreview(): { url: string; authText: string; envType: str
     endpointPath: runner.urlOrPath,
   });
   const target = profile?.envTargets?.[env?.id || ''];
-  const rawInput = runner.urlOrPath.trim();
+  const rawInput = applyPathVarsForPreview(runner.urlOrPath.trim());
   const explicitBase = effectiveRunnerBaseUrlOverride();
   const explicitPrefix = effectiveRunnerPrefixOverride();
 
@@ -642,13 +705,51 @@ function computeResolvedPreview(): { url: string; authText: string; envType: str
   };
 }
 
+function renderPathVarsBarHtml(): string {
+  const varNames = extractPathVarNamesUi(runner.urlOrPath);
+  if (varNames.length === 0) return '';
+  return `
+    <div class="path-vars-bar">
+      <span class="path-vars-label">路径变量:</span>
+      ${varNames
+        .map(
+          (vn) => `
+            <label class="path-var-chip">
+              <span class="mono">{${esc(vn)}}</span>
+              <input class="input mono path-var-input" data-path-var="${esc(vn)}" type="text" value="${esc(runner.pathParams[vn] ?? '')}" placeholder="必填值" />
+            </label>
+          `
+        )
+        .join('')}
+    </div>
+  `;
+}
+
+function syncPathVarsSlotDom() {
+  const slot = document.getElementById('path-vars-slot');
+  if (!slot) return;
+  const varNames = extractPathVarNamesUi(runner.urlOrPath);
+  const existingKeys = Array.from(slot.querySelectorAll<HTMLInputElement>('[data-path-var]')).map((el) => el.dataset.pathVar || '');
+  if (existingKeys.join('|') === varNames.join('|')) return;
+  slot.innerHTML = renderPathVarsBarHtml();
+  slot.querySelectorAll<HTMLInputElement>('[data-path-var]').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      const k = inp.dataset.pathVar!;
+      runner.pathParams[k] = inp.value;
+      updateResolvedPreviewDom();
+    });
+  });
+}
+
 function updateResolvedPreviewDom() {
   const el = document.getElementById('runner-resolved-preview');
   if (!el) return;
   const p = computeResolvedPreview();
+  const missingVars = extractPathVarNamesUi(p.url);
   el.innerHTML = `
     <span class="method-tag ${methodBadgeClass(runner.method)}">${esc(runner.method)}</span>
     <strong>${esc(p.url)}</strong>
+    ${missingVars.length ? `<span class="status-badge status-warn">⚠ 待填变量: ${esc(missingVars.map((v) => `{${v}}`).join(', '))}</span>` : ''}
     <span class="pill">路由: ${esc(p.profileName)}</span>
     <span class="pill">鉴权: ${esc(p.authText)}</span>
   `;
@@ -694,6 +795,10 @@ function loadEndpointIntoRunner(ep: CallableEndpoint, opts: { showdocItemId?: st
     endpointPath: ep.path,
   });
   const activeEnv = runner.envId || state.apiConfig?.activeEnvId || state.apiConfig?.environments?.[0]?.id || 'test';
+  const nextPathParams: Record<string, string> = { ...(ep.pathParams || {}) };
+  for (const vn of extractPathVarNamesUi(ep.path || '')) {
+    if (!(vn in nextPathParams)) nextPathParams[vn] = '';
+  }
   runner = {
     name: ep.name || `${ep.method} ${ep.path}`,
     method: (ep.method || 'GET').toUpperCase(),
@@ -707,6 +812,7 @@ function loadEndpointIntoRunner(ep: CallableEndpoint, opts: { showdocItemId?: st
     authPresetId: runner.authPresetId || '__auto__',
     showdocItemId: opts.showdocItemId || '',
     workspacePath: opts.workspacePath || ep.repoDir || '',
+    pathParams: nextPathParams,
     queryText: kvToLines(ep.queryParams),
     headersText: headersToLines(ep.headers),
     bodyText: ep.body || '',
@@ -735,6 +841,8 @@ function loadHistoryIntoRunner(h: ApiHistoryEntry) {
   const savedBase = h.overrideBaseUrl || '';
   const knownPrefixes = new Set((state.apiConfig?.gatewayPrefixPresets || []).map((g) => g.prefix));
   const savedPre = h.overridePrefix ?? '__auto__';
+  const histPathParams: Record<string, string> = {};
+  for (const vn of extractPathVarNamesUi(h.urlOrPath || h.finalUrl)) histPathParams[vn] = '';
   runner = {
     name: h.name,
     method: h.method,
@@ -748,6 +856,7 @@ function loadHistoryIntoRunner(h: ApiHistoryEntry) {
     authPresetId: h.authPresetId || '__auto__',
     showdocItemId: '',
     workspacePath: '',
+    pathParams: histPathParams,
     queryText: kvToLines(h.queryParams),
     headersText: headersToLines(h.headers),
     bodyText: h.body || '',
@@ -771,6 +880,17 @@ function formatInlineMarkdown(raw: string): string {
   s = s.replace(/\*([^*]+)\*/g, '<em>$1</em>');
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" data-ext-link="$2">$1</a>');
   return s;
+}
+
+let mdCacheKey = '';
+let mdCacheHtml = '';
+
+function renderMarkdownCached(pageId: string, md: string): string {
+  const key = `${pageId}::${md.length}::${md.slice(0, 48)}`;
+  if (key === mdCacheKey) return mdCacheHtml;
+  mdCacheKey = key;
+  mdCacheHtml = renderMarkdown(md);
+  return mdCacheHtml;
 }
 
 function renderMarkdown(md: string): string {
@@ -1041,7 +1161,8 @@ async function loadProject(itemId: string, keyword = '') {
   loading = true;
   render();
   try {
-    const sc = await callTool('showdoc_app_bootstrap', { view: 'docs', itemId, keyword });
+    // Fast path: only fetch project catalog without re-authenticating or rebuilding full state
+    const sc = await callTool('showdoc_app_load_catalog', { itemId, keyword, autoLoadFirstPage: !keyword });
     applyIncomingState(sc as unknown as PanelState);
   } catch (err) {
     loading = false;
@@ -1085,7 +1206,7 @@ async function jumpToUrl(urlInput: string) {
   }
 }
 
-async function scanCodeApis() {
+async function scanCodeApis(forceRefresh = false) {
   if (!codeProjectId && !codeCustomDir.trim()) {
     showToast('请先选择一个 Antigravity 项目或输入本地代码目录', 'err');
     return;
@@ -1098,6 +1219,7 @@ async function scanCodeApis() {
       workspaceDir: codeProjectId === '__custom__' ? codeCustomDir.trim() : '',
       source: codeSourceFilter,
       limit: 500,
+      forceRefresh,
     });
     codeEndpoints = Array.isArray(sc.endpoints) ? (sc.endpoints as CallableEndpoint[]) : [];
     codeTotal = Number(sc.total || codeEndpoints.length);
@@ -1131,6 +1253,7 @@ async function executeRunnerRequest() {
       authPresetId: runner.authPresetId === '__manual__' ? '__auto__' : runner.authPresetId,
       showdocItemId: runner.profileId === '__none__' ? '' : runner.showdocItemId,
       workspacePath: runner.profileId === '__none__' ? '' : runner.workspacePath,
+      pathParams: runner.pathParams,
       queryParams: parseKvText(runner.queryText, '='),
       headers: parseKvText(runner.headersText, ':'),
       body: runner.bodyText,
@@ -1421,7 +1544,7 @@ function renderDocsView(): string {
                 ${
                   renderMode === 'raw'
                     ? `<pre class="raw-md"><code>${esc(page.content)}</code></pre>`
-                    : `<article class="md-article">${renderMarkdown(page.content)}</article>`
+                    : `<article class="md-article">${renderMarkdownCached(page.pageId, page.content)}</article>`
                 }
               </div>
             `
@@ -1442,9 +1565,9 @@ function renderRunnerPane(showBackToDoc = false): string {
   const preview = computeResolvedPreview();
 
   const statusClass =
-    runnerResult && runnerResult.status >= 200 && runnerResult.status < 300
+    runnerResult && runnerResult.ok
       ? 'status-ok'
-      : runnerResult && runnerResult.status >= 300 && runnerResult.status < 400
+      : runnerResult && (runnerResult.status >= 200 && runnerResult.status < 400)
       ? 'status-warn'
       : 'toast-err';
 
@@ -1582,9 +1705,15 @@ function renderRunnerPane(showBackToDoc = false): string {
           <button type="button" class="btn btn-accent-run" id="btn-send-api" ${runnerSending ? 'disabled' : ''}>${runnerSending ? '请求中...' : '▶ 发送'}</button>
         </div>
 
+        <div id="path-vars-slot">${renderPathVarsBarHtml()}</div>
+
         <div id="runner-resolved-preview" class="resolved-preview">
           <span class="method-tag ${methodBadgeClass(runner.method)}">${esc(runner.method)}</span>
           <strong>${esc(preview.url)}</strong>
+          ${(() => {
+            const mv = extractPathVarNamesUi(preview.url);
+            return mv.length ? `<span class="status-badge status-warn">⚠ 待填变量: ${esc(mv.map((v) => `{${v}}`).join(', '))}</span>` : '';
+          })()}
           <span class="pill">路由: ${esc(preview.profileName)}</span>
           <span class="pill">鉴权: ${esc(preview.authText)}</span>
         </div>
@@ -1596,12 +1725,15 @@ function renderRunnerPane(showBackToDoc = false): string {
             <button type="button" class="subtab ${runnerReqTab === 'headers' ? 'active' : ''}" data-req-tab="headers">Headers</button>
             ${
               runnerReqTab === 'body'
-                ? `<select id="runner-body-type" class="input" style="height:26px;margin-left:auto;font-size:11.5px;">
-                    <option value="json" ${runner.bodyType === 'json' ? 'selected' : ''}>JSON</option>
-                    <option value="form" ${runner.bodyType === 'form' ? 'selected' : ''}>Form URL-Encoded</option>
-                    <option value="text" ${runner.bodyType === 'text' ? 'selected' : ''}>Plain Text</option>
-                    <option value="none" ${runner.bodyType === 'none' ? 'selected' : ''}>无 Body</option>
-                  </select>`
+                ? `<div class="row-inline" style="margin-left:auto;">
+                    <button type="button" class="btn btn-sm btn-secondary" id="btn-format-json" title="自动修复中文逗号、注释、缺逗号并格式化 JSON">✨ 修复/格式化</button>
+                    <select id="runner-body-type" class="input" style="height:26px;font-size:11.5px;">
+                      <option value="json" ${runner.bodyType === 'json' ? 'selected' : ''}>JSON</option>
+                      <option value="form" ${runner.bodyType === 'form' ? 'selected' : ''}>Form URL-Encoded</option>
+                      <option value="text" ${runner.bodyType === 'text' ? 'selected' : ''}>Plain Text</option>
+                      <option value="none" ${runner.bodyType === 'none' ? 'selected' : ''}>无 Body</option>
+                    </select>
+                  </div>`
                 : ''
             }
           </div>
@@ -1653,24 +1785,78 @@ function renderRunnerPane(showBackToDoc = false): string {
   `;
 }
 
-function renderCodeApisView(): string {
-  const projects = state.agyProjects || [];
+function getFilteredCodeEndpoints(): CallableEndpoint[] {
   const kw = codeKeyword.trim().toLowerCase();
   const tokens = kw ? kw.split(/\s+/).filter(Boolean) : [];
-  const filtered = codeEndpoints.filter((ep) => {
+  return codeEndpoints.filter((ep) => {
     if (codeSourceFilter !== 'all' && ep.source !== codeSourceFilter) return false;
     if (!tokens.length) return true;
     const hay = `${ep.method} ${ep.path} ${ep.controller || ''} ${ep.methodName || ''} ${ep.name} ${ep.relFile || ''}`.toLowerCase();
     return tokens.every((t) => hay.includes(t));
   });
+}
 
-  // Group by controller
+function renderCodeListItemsHtml(filtered: CallableEndpoint[]): string {
+  if (filtered.length === 0) {
+    return `<div class="empty-tree">${codeScannedOnce ? '没有匹配的代码接口' : '点击上方「扫描」自动提取本地项目 Spring Controller 与前端 API 接口'}</div>`;
+  }
   const groups = new Map<string, CallableEndpoint[]>();
   for (const ep of filtered.slice(0, 260)) {
     const g = ep.controller || '其他接口';
     if (!groups.has(g)) groups.set(g, []);
     groups.get(g)!.push(ep);
   }
+  return Array.from(groups.entries())
+    .map(
+      ([ctrl, eps]) => `
+        <div class="ctrl-group-title">${esc(ctrl)} (${eps.length})</div>
+        ${eps
+          .map(
+            (ep) => `
+              <button type="button" class="code-ep-item ${selectedCodeEndpointId === ep.id ? 'active' : ''}" data-pick-code-ep="${esc(ep.id)}" title="${esc(ep.name)} · ${esc(ep.relFile || '')}:${esc(ep.line || '')}">
+                <div class="code-ep-top">
+                  <span class="method-tag ${methodBadgeClass(ep.method)}">${esc(ep.method)}</span>
+                  <span class="code-ep-path">${esc(ep.path)}</span>
+                </div>
+                <div class="code-ep-sub">${esc(ep.name)}</div>
+              </button>
+            `
+          )
+          .join('')}
+      `
+    )
+    .join('');
+}
+
+let codeFilterTimer: ReturnType<typeof setTimeout> | null = null;
+
+function updateCodeListDomOnly() {
+  const listEl = document.getElementById('code-ep-list');
+  const countEl = document.getElementById('code-ep-count');
+  if (!listEl) return;
+  const filtered = getFilteredCodeEndpoints();
+  if (countEl) {
+    countEl.textContent = codeScanning
+      ? '正在解析 Controller 与 DTO 字段...'
+      : `已匹配 ${filtered.length} / ${codeTotal} 个代码接口（点击即载入右侧调试）`;
+  }
+  listEl.innerHTML = renderCodeListItemsHtml(filtered);
+  listEl.querySelectorAll<HTMLButtonElement>('[data-pick-code-ep]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.pickCodeEp!;
+      const ep = codeEndpoints.find((x) => x.id === id);
+      if (ep) {
+        selectedCodeEndpointId = ep.id;
+        runnerDocCandidates = [];
+        loadEndpointIntoRunner(ep, { workspacePath: ep.repoDir || '' });
+      }
+    });
+  });
+}
+
+function renderCodeApisView(): string {
+  const projects = state.agyProjects || [];
+  const filtered = getFilteredCodeEndpoints();
 
   return `
     <div class="runner-layout">
@@ -1702,36 +1888,13 @@ function renderCodeApisView(): string {
               <option value="frontend" ${codeSourceFilter === 'frontend' ? 'selected' : ''}>前端</option>
             </select>
           </div>
-          <div class="muted" style="font-size:11px;">
+          <div id="code-ep-count" class="muted" style="font-size:11px;">
             ${codeScanning ? '正在解析 Controller 与 DTO 字段...' : `已匹配 ${filtered.length} / ${codeTotal} 个代码接口（点击即载入右侧调试）`}
           </div>
         </div>
 
-        <div class="tree-scroll">
-          ${
-            filtered.length === 0
-              ? `<div class="empty-tree">${codeScannedOnce ? '没有匹配的代码接口' : '点击上方「扫描」自动提取本地项目 Spring Controller 与前端 API 接口'}</div>`
-              : Array.from(groups.entries())
-                  .map(
-                    ([ctrl, eps]) => `
-                      <div class="ctrl-group-title">${esc(ctrl)} (${eps.length})</div>
-                      ${eps
-                        .map(
-                          (ep) => `
-                            <button type="button" class="code-ep-item ${selectedCodeEndpointId === ep.id ? 'active' : ''}" data-pick-code-ep="${esc(ep.id)}" title="${esc(ep.name)} · ${esc(ep.relFile || '')}:${esc(ep.line || '')}">
-                              <div class="code-ep-top">
-                                <span class="method-tag ${methodBadgeClass(ep.method)}">${esc(ep.method)}</span>
-                                <span class="code-ep-path">${esc(ep.path)}</span>
-                              </div>
-                              <div class="code-ep-sub">${esc(ep.name)}</div>
-                            </button>
-                          `
-                        )
-                        .join('')}
-                    `
-                  )
-                  .join('')
-          }
+        <div id="code-ep-list" class="tree-scroll">
+          ${renderCodeListItemsHtml(filtered)}
         </div>
       </aside>
       ${renderRunnerPane(false)}
@@ -2091,6 +2254,13 @@ function renderSettingsView(): string {
 }
 
 function render() {
+  // Preserve scroll positions across renders to eliminate UI jumpiness
+  const prevScrolls: Record<string, number> = {};
+  for (const sel of ['.tree-scroll', '.doc-body', '.runner-scroll', '.settings-wrap']) {
+    const el = root.querySelector<HTMLElement>(sel);
+    if (el) prevScrolls[sel] = el.scrollTop;
+  }
+
   const userLabel = state.viewer?.name || state.viewer?.username || (state.connected ? 'Cookie 已授权' : '未登录');
   root.innerHTML = `
     <div class="shell">
@@ -2131,6 +2301,12 @@ function render() {
   `;
   renderToastOnly();
   bindEvents();
+  for (const [sel, top] of Object.entries(prevScrolls)) {
+    if (top > 0) {
+      const el = root.querySelector<HTMLElement>(sel);
+      if (el) el.scrollTop = top;
+    }
+  }
 }
 
 function bindEvents() {
@@ -2168,7 +2344,7 @@ function bindEvents() {
   });
 
   document.getElementById('btn-refresh-project')?.addEventListener('click', () => {
-    bootstrap({ view: 'docs', itemId: state.selectedItemId, pageId: state.selectedPage?.pageId || '' });
+    bootstrap({ view: 'docs', itemId: state.selectedItemId, pageId: state.selectedPage?.pageId || '', forceRefresh: true });
   });
 
   const searchForm = document.getElementById('catalog-search-form') as HTMLFormElement | null;
@@ -2262,20 +2438,17 @@ function bindEvents() {
   document.getElementById('code-custom-dir')?.addEventListener('input', (e) => {
     codeCustomDir = (e.currentTarget as HTMLInputElement).value;
   });
-  document.getElementById('btn-scan-code')?.addEventListener('click', () => scanCodeApis());
+  document.getElementById('btn-scan-code')?.addEventListener('click', () => scanCodeApis(true));
   document.getElementById('code-filter-input')?.addEventListener('input', (e) => {
     codeKeyword = (e.currentTarget as HTMLInputElement).value;
-    const pos = (e.currentTarget as HTMLInputElement).selectionStart || codeKeyword.length;
-    render();
-    const inp = document.getElementById('code-filter-input') as HTMLInputElement | null;
-    if (inp) {
-      inp.focus();
-      inp.setSelectionRange(pos, pos);
-    }
+    if (codeFilterTimer) clearTimeout(codeFilterTimer);
+    codeFilterTimer = setTimeout(() => {
+      updateCodeListDomOnly();
+    }, 80);
   });
   document.getElementById('code-source-filter')?.addEventListener('change', (e) => {
     codeSourceFilter = (e.currentTarget as HTMLSelectElement).value as 'all' | 'java' | 'frontend';
-    render();
+    updateCodeListDomOnly();
   });
   root.querySelectorAll<HTMLButtonElement>('[data-pick-code-ep]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2386,7 +2559,26 @@ function bindEvents() {
   });
   document.getElementById('runner-path')?.addEventListener('input', (e) => {
     runner.urlOrPath = (e.currentTarget as HTMLInputElement).value;
+    syncPathVarsSlotDom();
     updateResolvedPreviewDom();
+  });
+  root.querySelectorAll<HTMLInputElement>('[data-path-var]').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      const k = inp.dataset.pathVar!;
+      runner.pathParams[k] = inp.value;
+      updateResolvedPreviewDom();
+    });
+  });
+  document.getElementById('btn-format-json')?.addEventListener('click', () => {
+    const res = repairJsonInUi(runner.bodyText);
+    if (res.ok) {
+      runner.bodyText = res.text;
+      const ta = document.getElementById('runner-body') as HTMLTextAreaElement | null;
+      if (ta) ta.value = res.text;
+      showToast('JSON 校验通过并已格式化', 'ok');
+    } else {
+      showToast('JSON 存在语法错误，请检查括号与引号是否匹配', 'err');
+    }
   });
   document.getElementById('runner-path')?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
@@ -2586,7 +2778,7 @@ function bindEvents() {
 
   // Existing ShowDoc settings bindings
   document.getElementById('btn-test-conn')?.addEventListener('click', () => {
-    bootstrap({ view: 'settings' });
+    bootstrap({ view: 'settings', forceRefresh: true });
   });
   document.getElementById('btn-check-update')?.addEventListener('click', () => checkPluginUpdate(true));
   document.getElementById('btn-apply-update')?.addEventListener('click', () => applyPluginUpdate());
