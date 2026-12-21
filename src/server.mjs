@@ -7,6 +7,9 @@ import { z } from 'zod';
 import { ShowDocClient, parseShowdocRef } from './showdoc-client.mjs';
 import { DEFAULT_SITE_URL, ShowDocStore, resolveDataDir } from './store.mjs';
 import { PluginUpdater } from './updater.mjs';
+import { listAgyProjects } from './agy-projects.mjs';
+import { parseShowDocApiEndpoints, scanWorkspaceApiEndpoints } from './api-parser.mjs';
+import { executeApiRequest, resolveTargetRequest } from './api-runner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -55,27 +58,36 @@ function errResult(error, extra = {}) {
 async function buildPanelState({ view = 'docs', url = '', itemId = '', pageId = '', keyword = '' } = {}) {
   const publicConfig = store.getPublicConfig();
   const preferences = store.getPreferences();
+  const apiConfig = store.getPublicApiConfig();
+  const apiHistory = store.getApiHistory();
+  const agyProjects = listAgyProjects();
   const ref = url ? parseShowdocRef(url) : { siteUrl: '', itemId: '', pageId: '' };
   const targetSiteUrl = ref.siteUrl || publicConfig.siteUrl || DEFAULT_SITE_URL;
   const targetItemId = String(itemId || ref.itemId || '').trim();
   const targetPageId = String(pageId || ref.pageId || '').trim();
+  const validViews = new Set(['docs', 'code', 'runner', 'settings']);
+  const requestedView = validViews.has(view) ? view : 'docs';
 
   if (!hasSavedAuth()) {
     return {
       ok: true,
       connected: false,
       needsAuth: true,
-      view: 'settings',
+      view: requestedView === 'code' || requestedView === 'runner' ? requestedView : 'settings',
       defaultSiteUrl: DEFAULT_SITE_URL,
       pluginVersion: updater.getCurrentVersion(),
       updateInfo: updater.getCachedUpdateInfo(),
       publicConfig,
       preferences,
+      apiConfig,
+      apiHistory,
+      agyProjects,
       viewer: null,
       items: [],
       selectedItemId: targetItemId,
       catalog: null,
       selectedPage: null,
+      parsedPageEndpoints: [],
       keyword: String(keyword || ''),
       error: '',
     };
@@ -156,21 +168,34 @@ async function buildPanelState({ view = 'docs', url = '', itemId = '', pageId = 
     });
   }
 
+  const parsedPageEndpoints = selectedPage
+    ? parseShowDocApiEndpoints(selectedPage.content, selectedPage.title)
+    : [];
+
   return {
     ok: true,
     connected,
     needsAuth: !connected && !selectedPage && !catalog,
-    view: !connected && !selectedPage && !catalog ? 'settings' : (view === 'settings' ? 'settings' : 'docs'),
+    view:
+      requestedView === 'code' || requestedView === 'runner'
+        ? requestedView
+        : !connected && !selectedPage && !catalog
+        ? 'settings'
+        : requestedView,
     defaultSiteUrl: DEFAULT_SITE_URL,
     pluginVersion: updater.getCurrentVersion(),
     updateInfo: updater.getCachedUpdateInfo(),
     publicConfig: store.getPublicConfig(),
     preferences: store.getPreferences(),
+    apiConfig: store.getPublicApiConfig(),
+    apiHistory: store.getApiHistory(),
+    agyProjects,
     viewer,
     items,
     selectedItemId: activeItemId,
     catalog,
     selectedPage,
+    parsedPageEndpoints,
     keyword: String(keyword || ''),
     itemPasswordRequired,
     error: pageError || catalogError || (!connected ? authError : ''),
@@ -221,9 +246,9 @@ server.registerTool(
   'showdoc_open_panel',
   {
     title: 'ShowDoc Workbench',
-    description: 'Open the interactive ShowDoc Workbench UI (in side pane, global view, or inline) to browse projects and API docs, search pages, cite docs into chat, or configure DPAPI-encrypted login/auth.',
+    description: 'Open the interactive ShowDoc & API Runner Workbench UI (in side pane, global view, or inline) to browse ShowDoc docs, scan local IDE code endpoints, invoke APIs across local/test/prod environments with DPAPI-encrypted Authorization, or configure auth.',
     inputSchema: {
-      view: z.enum(['docs', 'settings']).optional().describe('Initial panel tab: docs or settings'),
+      view: z.enum(['docs', 'code', 'runner', 'settings']).optional().describe('Initial panel tab: docs, code, runner, or settings'),
       url: z.string().optional().describe('Optional ShowDoc URL to jump to immediately, e.g. https://showdoc.example.com/web/#/1/100'),
       itemId: z.string().optional().describe('Optional ShowDoc project item_id, e.g. 1'),
       pageId: z.string().optional().describe('Optional ShowDoc page_id, e.g. 100'),
@@ -337,8 +362,9 @@ server.registerTool(
         title: page.title,
         url: page.url || urlOrPageId,
       });
+      const parsedEndpoints = parseShowDocApiEndpoints(page.content, page.title);
       const text = `# ${page.title}\n\n- URL: ${page.url || urlOrPageId}\n- 项目 ID: ${page.itemId || ref.itemId || '-'} | 页面 ID: ${page.pageId}\n- 作者: ${page.author || '-'} | 更新时间: ${page.updatedAt || '-'}\n\n---\n\n${page.content}`;
-      return okResult(text, { ok: true, page });
+      return okResult(text, { ok: true, page, parsedEndpoints });
     } catch (err) {
       return errResult(err);
     }
@@ -509,6 +535,205 @@ server.registerTool(
   }
 );
 
+server.registerTool(
+  'showdoc_list_api_envs',
+  {
+    title: 'List API Environments & Service Profiles',
+    description:
+      'List configured API testing environments (local/test/prod/custom), service routing profiles, and imported Antigravity project workspaces (never exposes plaintext Authorization tokens or cookies).',
+    inputSchema: {},
+  },
+  async () => {
+    try {
+      const apiConfig = store.getPublicApiConfig();
+      const agyProjects = listAgyProjects();
+      const lines = [
+        `当前激活环境: ${apiConfig.activeEnvId} | 全局通用 Authorization: ${apiConfig.hasDefaultAuthorization ? `已加密保存 (${apiConfig.defaultAuthorizationPreview})` : '未配置'}`,
+        '',
+        '已配置环境:',
+        ...(apiConfig.environments || []).map(
+          (e) =>
+            `- [${e.id}] ${e.name} (${e.envType}) -> ${e.defaultBaseUrl || '(未设默认地址)'} | 独立Token: ${e.hasAuthorization ? e.authorizationPreview : '继承全局'}`
+        ),
+        '',
+        '服务路由配置:',
+        ...((apiConfig.serviceProfiles || []).length
+          ? apiConfig.serviceProfiles.map(
+              (p) =>
+                `- [${p.id}] ${p.name} | ShowDoc: [${p.showdocItemIds.join(',')}] | 工作区: [${p.workspaceKeywords.join(',')}] | 网关前缀: ${p.gatewayPrefix || '-'}`
+            )
+          : ['- (暂无自定义服务路由，可直接在设置页添加)']),
+      ];
+      return okResult(lines.join('\n'), { ok: true, apiConfig, agyProjects });
+    } catch (err) {
+      return errResult(err);
+    }
+  }
+);
+
+server.registerTool(
+  'showdoc_scan_code_apis',
+  {
+    title: 'Scan IDE Workspace Code API Endpoints',
+    description:
+      'Scan local IDE project directories (Spring MVC @RestController/@Controller and frontend src/api/*.js|ts) to discover callable HTTP endpoints with auto-generated request DTO JSON skeletons.',
+    inputSchema: {
+      workspaceDir: z.string().optional().default('').describe('Explicit local repository directory path to scan'),
+      agyProjectId: z.string().optional().default('').describe('Optional Antigravity project ID (from showdoc_list_api_envs) to scan all its folders'),
+      keyword: z.string().optional().default('').describe('Optional fuzzy filter keyword (matches path, controller, method, or summary)'),
+      source: z.enum(['all', 'java', 'frontend']).optional().default('all').describe('Filter endpoint source type'),
+      limit: z.number().int().min(1).max(300).optional().default(100).describe('Max endpoints to return'),
+    },
+  },
+  async ({ workspaceDir = '', agyProjectId = '', keyword = '', source = 'all', limit = 100 } = {}) => {
+    try {
+      const dirs = [];
+      if (workspaceDir) dirs.push(workspaceDir);
+      if (agyProjectId) {
+        const proj = listAgyProjects().find((p) => p.id === agyProjectId || p.name === agyProjectId);
+        if (proj) dirs.push(...proj.folders);
+      }
+      if (dirs.length === 0) {
+        throw new Error('请传入 workspaceDir 或 agyProjectId 以指定要扫描的本地代码仓库');
+      }
+      const scanned = scanWorkspaceApiEndpoints(dirs, { keyword, source, limit });
+      const lines = [
+        `扫描目录: ${scanned.scannedRepos.join(', ')} | 共匹配 ${scanned.total} 个接口${scanned.truncated ? `（展示前 ${scanned.endpoints.length} 个）` : ''}:`,
+        ...scanned.endpoints.map(
+          (ep) => `- [${ep.method}] ${ep.path} — ${ep.name} (${ep.controller}.${ep.methodName}, ${ep.relFile}:${ep.line})`
+        ),
+      ];
+      return okResult(lines.join('\n'), { ok: true, ...scanned });
+    } catch (err) {
+      return errResult(err);
+    }
+  }
+);
+
+async function runApiCallWithStore(args = {}) {
+  const apiConfig = store.getApiConfigWithSecrets();
+  let urlOrPath = String(args.urlOrPath || '').trim();
+  let method = String(args.method || '').trim();
+  let queryParams = args.queryParams && typeof args.queryParams === 'object' ? { ...args.queryParams } : {};
+  let headers = args.headers && typeof args.headers === 'object' ? { ...args.headers } : {};
+  let body = args.body !== undefined && args.body !== null ? String(args.body) : '';
+  let bodyType = String(args.bodyType || 'json');
+  let showdocItemId = String(args.showdocItemId || '').trim();
+
+  if (args.showdocPageId && !urlOrPath) {
+    const ref = parseShowdocRef(args.showdocPageId);
+    if (!ref.pageId) {
+      throw new Error('传入的 showdocPageId 无效');
+    }
+    const client = createClient(ref.siteUrl);
+    const page = await client.getPageInfo(ref.pageId);
+    if (!showdocItemId && page.itemId) showdocItemId = page.itemId;
+    const eps = parseShowDocApiEndpoints(page.content, page.title);
+    const idx = Math.max(0, Number(args.endpointIndex || 0));
+    const ep = eps[idx] || eps[0];
+    if (!ep) {
+      throw new Error(`未能从 ShowDoc 页面 #${page.pageId}《${page.title}》中解析出可调用的接口路径`);
+    }
+    urlOrPath = ep.path;
+    if (!method) method = ep.method;
+    if (Object.keys(queryParams).length === 0) queryParams = { ...ep.queryParams };
+    headers = { ...ep.headers, ...headers };
+    if (!body && ep.body) {
+      body = ep.body;
+      bodyType = ep.bodyType || 'json';
+    }
+  }
+
+  if (!urlOrPath) {
+    throw new Error('请提供要调用的接口路径/URL (urlOrPath) 或 showdocPageId');
+  }
+
+  const resolved = resolveTargetRequest({
+    apiConfig,
+    envId: args.envId || apiConfig.activeEnvId,
+    profileId: args.profileId || '',
+    showdocItemId,
+    workspacePath: args.workspacePath || '',
+    urlOrPath,
+    method: method || 'GET',
+    queryParams,
+    headers,
+    body,
+    bodyType,
+    useDefaultAuth: args.useDefaultAuth !== false,
+    overrideAuthorization: args.overrideAuthorization || '',
+    overrideCookie: args.overrideCookie || '',
+  });
+
+  const timeoutMs = Number(args.timeoutMs || apiConfig.timeoutMs || 20000);
+  const result = await executeApiRequest(resolved, { timeoutMs });
+
+  const history = store.recordApiHistory({
+    name: String(args.name || '').trim() || `${resolved.method} ${urlOrPath}`,
+    envId: resolved.env?.id || '',
+    envName: resolved.env?.name || '',
+    envType: resolved.env?.envType || '',
+    profileId: resolved.profile?.id || '',
+    method: resolved.method,
+    urlOrPath,
+    finalUrl: resolved.url,
+    queryParams,
+    headers: args.headers || {},
+    body: resolved.bodyText,
+    bodyType: resolved.bodyType,
+    status: result.status,
+    durationMs: result.durationMs,
+    ok: result.ok,
+  });
+
+  return { result, history };
+}
+
+server.registerTool(
+  'showdoc_call_api',
+  {
+    title: 'Invoke HTTP API with Multi-Env DPAPI Auth',
+    description:
+      'Invoke an HTTP API endpoint (from IDE controller code or a ShowDoc page) against local/test/prod environments using DPAPI-encrypted Authorization headers. Supports passing urlOrPath directly or showdocPageId to auto-parse and call a ShowDoc doc. Never exposes raw tokens.',
+    inputSchema: {
+      urlOrPath: z.string().optional().default('').describe('Full URL (http://...) or relative path (e.g. /api/common/batchGetEmployeeStatusInfo)'),
+      method: z.enum(['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD']).optional().default('GET').describe('HTTP method'),
+      envId: z.string().optional().default('').describe('Target environment ID, e.g. local, test, or prod'),
+      profileId: z.string().optional().default('').describe('Optional service profile ID for baseUrl & gateway prefix routing'),
+      showdocPageId: z.string().optional().default('').describe('Optional ShowDoc URL or pageId to auto-parse endpoint & request example'),
+      endpointIndex: z.number().int().min(0).optional().default(0).describe('Endpoint index when ShowDoc page has multiple APIs'),
+      showdocItemId: z.string().optional().default('').describe('Optional ShowDoc itemId for automatic service profile matching'),
+      workspacePath: z.string().optional().default('').describe('Optional local workspace path for automatic service profile matching'),
+      queryParams: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional().describe('Optional URL query parameters'),
+      headers: z.record(z.string(), z.string()).optional().describe('Optional extra HTTP headers'),
+      body: z.string().optional().default('').describe('Optional request body string (JSON or form)'),
+      bodyType: z.enum(['json', 'form', 'text', 'none']).optional().default('json').describe('Request body encoding type'),
+      useDefaultAuth: z.boolean().optional().default(true).describe('Whether to inject configured DPAPI Authorization/Cookie automatically'),
+      timeoutMs: z.number().int().min(1000).max(120000).optional().describe('Optional request timeout in milliseconds'),
+    },
+  },
+  async (args = {}) => {
+    try {
+      const { result } = await runApiCallWithStore(args);
+      const preview = result.body.length > 8000 ? `${result.body.slice(0, 8000)}\n...[已截断，总长 ${result.body.length} 字符]` : result.body;
+      const text = [
+        `[${result.status} ${result.statusText || ''}] ${result.request.method} ${result.request.url} (${result.durationMs}ms, ${result.sizeBytes}B)`,
+        `- 环境: ${result.request.env?.name || '-'} | 路由: ${result.request.profile?.name || '默认'} | 鉴权来源: ${result.request.authSource}`,
+        result.hint ? `- ⚠ 提示: ${result.hint}` : '',
+        '',
+        '```' + (result.isJson ? 'json' : 'text'),
+        preview,
+        '```',
+      ]
+        .filter((l) => l !== '')
+        .join('\n');
+      return okResult(text, { ok: true, result });
+    } catch (err) {
+      return errResult(err);
+    }
+  }
+);
+
 // --- App-Only Tools (visibility: ["app"] — strictly isolated from model context) ---
 const APP_ONLY_META = { ui: { visibility: ['app'] } };
 
@@ -518,7 +743,7 @@ server.registerTool(
     title: 'Bootstrap ShowDoc UI',
     description: 'Load initial or refreshed state for the ShowDoc Workbench UI.',
     inputSchema: {
-      view: z.enum(['docs', 'settings']).optional(),
+      view: z.enum(['docs', 'code', 'runner', 'settings']).optional(),
       url: z.string().optional(),
       itemId: z.string().optional(),
       pageId: z.string().optional(),
@@ -728,6 +953,120 @@ server.registerTool(
     try {
       const res = await updater.applyUpdate({ downloadUrl });
       return okResult(`已更新至 v${res.updatedVersion}`, res);
+    } catch (err) {
+      return errResult(err);
+    }
+  }
+);
+
+server.registerTool(
+  'showdoc_app_save_api_config',
+  {
+    title: 'Save API Runner Environments & DPAPI Tokens',
+    description: 'Persist global DPAPI-encrypted Authorization token, multi-environment configs (local/test/prod/custom), and service routing profiles.',
+    inputSchema: {
+      activeEnvId: z.string().optional(),
+      defaultAuthorization: z.string().optional(),
+      clearDefaultAuthorization: z.boolean().optional(),
+      timeoutMs: z.number().optional(),
+      environments: z.array(z.any()).optional(),
+      serviceProfiles: z.array(z.any()).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args = {}) => {
+    try {
+      const apiConfig = store.saveApiConfig(args || {});
+      return okResult('api_config_saved', {
+        ok: true,
+        apiConfig,
+        message: '已使用 Windows DPAPI 加密保存 API 多环境与鉴权配置。',
+      });
+    } catch (err) {
+      return errResult(err);
+    }
+  }
+);
+
+server.registerTool(
+  'showdoc_app_scan_code_apis',
+  {
+    title: 'Scan IDE Workspace Endpoints for UI',
+    description: 'Scan selected Antigravity project or custom directory for Spring Controllers and frontend API definitions.',
+    inputSchema: {
+      agyProjectId: z.string().optional().default(''),
+      workspaceDir: z.string().optional().default(''),
+      keyword: z.string().optional().default(''),
+      source: z.enum(['all', 'java', 'frontend']).optional().default('all'),
+      limit: z.number().int().min(1).max(600).optional().default(400),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ agyProjectId = '', workspaceDir = '', keyword = '', source = 'all', limit = 400 } = {}) => {
+    try {
+      const dirs = [];
+      if (workspaceDir.trim()) dirs.push(workspaceDir.trim());
+      if (agyProjectId.trim()) {
+        const proj = listAgyProjects().find((p) => p.id === agyProjectId.trim());
+        if (proj) dirs.push(...proj.folders);
+      }
+      if (dirs.length === 0) {
+        return okResult('empty', { ok: true, scannedRepos: [], total: 0, truncated: false, endpoints: [] });
+      }
+      const scanned = scanWorkspaceApiEndpoints(dirs, { keyword, source, limit });
+      return okResult('scanned', { ok: true, ...scanned });
+    } catch (err) {
+      return errResult(err);
+    }
+  }
+);
+
+server.registerTool(
+  'showdoc_app_execute_api',
+  {
+    title: 'Execute HTTP API Request from UI',
+    description: 'Execute an HTTP request from the Workbench UI using DPAPI-encrypted Authorization headers and record masked history.',
+    inputSchema: {
+      name: z.string().optional().default(''),
+      urlOrPath: z.string().min(1),
+      method: z.string().optional().default('GET'),
+      envId: z.string().optional().default(''),
+      profileId: z.string().optional().default(''),
+      showdocItemId: z.string().optional().default(''),
+      workspacePath: z.string().optional().default(''),
+      queryParams: z.record(z.string(), z.string()).optional(),
+      headers: z.record(z.string(), z.string()).optional(),
+      body: z.string().optional().default(''),
+      bodyType: z.enum(['json', 'form', 'text', 'none']).optional().default('json'),
+      useDefaultAuth: z.boolean().optional().default(true),
+      overrideAuthorization: z.string().optional().default(''),
+      overrideCookie: z.string().optional().default(''),
+      timeoutMs: z.number().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args = {}) => {
+    try {
+      const { result, history } = await runApiCallWithStore(args);
+      return okResult('executed', { ok: true, result, apiHistory: history });
+    } catch (err) {
+      return errResult(err);
+    }
+  }
+);
+
+server.registerTool(
+  'showdoc_app_clear_api_history',
+  {
+    title: 'Clear API Request History',
+    description: 'Clear recent API request history stored locally.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    try {
+      const apiHistory = store.clearApiHistory();
+      return okResult('cleared', { ok: true, apiHistory, message: '已清空接口调用历史。' });
     } catch (err) {
       return errResult(err);
     }

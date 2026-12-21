@@ -1,0 +1,270 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { parseShowDocApiEndpoints, scanWorkspaceApiEndpoints } from '../src/api-parser.mjs';
+import { executeApiRequest, resolveTargetRequest } from '../src/api-runner.mjs';
+import { ShowDocStore } from '../src/store.mjs';
+
+test('parseShowDocApiEndpoints parses classic ShowDoc Markdown format', () => {
+  const md = `
+**简要描述：**
+- 批量查询员工信息
+
+**请求URL：**
+- \`api/common/batchGetEmplByCondition\`
+
+**请求方式：**
+- post
+
+**请求示例**
+\`\`\`
+{
+  "servicePlatform": "Amazon",
+  "employeeNoList": ["182453"]
+}
+\`\`\`
+
+**返回示例**
+\`\`\`
+{"success": true}
+\`\`\`
+`;
+  const eps = parseShowDocApiEndpoints(md, '批量查询');
+  assert.equal(eps.length, 1);
+  assert.equal(eps[0].method, 'POST');
+  assert.equal(eps[0].path, '/api/common/batchGetEmplByCondition');
+  assert.equal(eps[0].bodyType, 'json');
+  assert.deepEqual(JSON.parse(eps[0].body), {
+    servicePlatform: 'Amazon',
+    employeeNoList: ['182453'],
+  });
+});
+
+test('parseShowDocApiEndpoints parses Markdown table + curl format with query examples', () => {
+  const md = `
+## 1. 通用月度归档分页查询
+
+| 项目 | 说明 |
+|---|---|
+| 接口地址 | \`/monthlyFileCollect/list\` |
+| 请求方式 | GET |
+
+| 参数名 | 位置 | 类型 | 必填 | 说明 | 示例 |
+|---|---|---|---|---|---|
+| platform | Query | String | 是 | 平台 | \`AMAZON\` |
+| pageNo | Query | Integer | 否 | 页码 | \`1\` |
+
+### 请求示例
+\`\`\`bash
+# 查询指定月份
+curl "http://localhost:8080/monthlyFileCollect/list?platform=AMAZON&reportType=TRANSACTION_REPORT&month=2026-09"
+\`\`\`
+`;
+  const eps = parseShowDocApiEndpoints(md, '归档列表');
+  assert.equal(eps.length, 1);
+  assert.equal(eps[0].method, 'GET');
+  assert.equal(eps[0].path, '/monthlyFileCollect/list');
+  assert.equal(eps[0].queryParams.platform, 'AMAZON');
+  assert.equal(eps[0].queryParams.reportType, 'TRANSACTION_REPORT');
+  assert.equal(eps[0].queryParams.month, '2026-09');
+});
+
+test('scanWorkspaceApiEndpoints discovers Spring MVC Controllers with DTO JSON skeletons and frontend APIs', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'showdoc-scan-'));
+  try {
+    const javaDir = path.join(tmp, 'src', 'main', 'java', 'com', 'example');
+    const apiDir = path.join(tmp, 'src', 'api');
+    fs.mkdirSync(javaDir, { recursive: true });
+    fs.mkdirSync(apiDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(javaDir, 'QueryOrderDTO.java'),
+      `package com.example;
+      public class QueryOrderDTO {
+        private List<Long> orderIds;
+        private String status;
+        private Boolean includeDetail;
+      }`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(javaDir, 'OrderController.java'),
+      `package com.example;
+      @RestController
+      @RequestMapping("/api/order")
+      public class OrderController {
+        /**
+         * 批量查询订单状态
+         */
+        @PostMapping("/batchQuery")
+        public Object batchQuery(@RequestBody QueryOrderDTO dto) { return null; }
+
+        @GetMapping("/detail")
+        public Object getDetail(@RequestParam(value = "orderNo", defaultValue = "ORD001") String orderNo) { return null; }
+      }`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(apiDir, 'order.api.js'),
+      `// 查询订单列表
+      export const listOrders = (params) => axios.request({
+        url: 'orders/list',
+        method: 'get',
+        params
+      });`,
+      'utf8'
+    );
+
+    const res = scanWorkspaceApiEndpoints([tmp]);
+    assert.equal(res.total, 3);
+    const postEp = res.endpoints.find((e) => e.path === '/api/order/batchQuery');
+    assert.ok(postEp);
+    assert.equal(postEp.method, 'POST');
+    assert.equal(postEp.name, '批量查询订单状态');
+    assert.deepEqual(JSON.parse(postEp.body), {
+      orderIds: [0],
+      status: '',
+      includeDetail: false,
+    });
+
+    const getEp = res.endpoints.find((e) => e.path === '/api/order/detail');
+    assert.ok(getEp);
+    assert.equal(getEp.queryParams.orderNo, 'ORD001');
+
+    const feEp = res.endpoints.find((e) => e.source === 'frontend');
+    assert.ok(feEp);
+    assert.equal(feEp.path, '/orders/list');
+    assert.equal(feEp.method, 'GET');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveTargetRequest routes local/test/prod prefixes and resolves DPAPI auth hierarchy', () => {
+  const apiConfig = {
+    activeEnvId: 'test',
+    defaultAuthorization: 'global-universal-token-123456',
+    environments: [
+      { id: 'local', name: '本地', envType: 'local', defaultBaseUrl: 'http://127.0.0.1:8080', authorization: '' },
+      { id: 'test', name: '测试', envType: 'test', defaultBaseUrl: 'http://test.example.internal', authorization: '' },
+      { id: 'prod', name: '线上', envType: 'prod', defaultBaseUrl: 'http://prod.example.internal', authorization: '' },
+    ],
+    serviceProfiles: [
+      {
+        id: 'order',
+        name: '订单服务',
+        showdocItemIds: ['10'],
+        workspaceKeywords: ['order-service'],
+        gatewayPrefix: '/order',
+        envTargets: {
+          local: { baseUrl: 'http://127.0.0.1:8018', pathPrefix: '', stripPrefixes: ['/order'] },
+          test: { baseUrl: 'http://test.example.internal', pathPrefix: '/order', stripPrefixes: [] },
+          prod: { baseUrl: 'http://prod.example.internal', pathPrefix: '/order', stripPrefixes: [] },
+        },
+      },
+      {
+        id: 'legacy',
+        name: '老单体服务',
+        showdocItemIds: [],
+        workspaceKeywords: ['legacy-monolith'],
+        gatewayPrefix: '/legacy',
+        envTargets: {
+          local: { baseUrl: 'http://127.0.0.1:8181', pathPrefix: '/legacy', authorization: 'legacy-special-token-999' },
+        },
+      },
+    ],
+  };
+
+  const localReq = resolveTargetRequest({
+    apiConfig,
+    envId: 'local',
+    showdocItemId: '10',
+    urlOrPath: '/order/list',
+    method: 'GET',
+  });
+  assert.equal(localReq.url, 'http://127.0.0.1:8018/list');
+  assert.equal(localReq.headers.Authorization, 'global-universal-token-123456');
+
+  const prodReq = resolveTargetRequest({
+    apiConfig,
+    envId: 'prod',
+    showdocItemId: '10',
+    urlOrPath: '/list',
+    method: 'POST',
+    body: '{"a":1}',
+  });
+  assert.equal(prodReq.url, 'http://prod.example.internal/order/list');
+  assert.equal(prodReq.headers.Authorization, 'global-universal-token-123456');
+
+  const legacyReq = resolveTargetRequest({
+    apiConfig,
+    envId: 'local',
+    workspacePath: 'D:\\Projects\\legacy-monolith',
+    urlOrPath: '/items/query',
+    method: 'POST',
+    body: '{}',
+  });
+  assert.equal(legacyReq.url, 'http://127.0.0.1:8181/legacy/items/query');
+  assert.equal(legacyReq.headers.Authorization, 'legacy-special-token-999');
+});
+
+test('ShowDocStore encrypts API tokens and executes real loopback HTTP request', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'showdoc-store-'));
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          method: req.method,
+          url: req.url,
+          authMatched: req.headers.authorization === 'secret-universal-token-abcdef',
+          echo: body ? JSON.parse(body) : null,
+        })
+      );
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+
+  try {
+    const store = new ShowDocStore(tmpDir);
+    const pub = store.saveApiConfig({
+      activeEnvId: 'local',
+      defaultAuthorization: 'secret-universal-token-abcdef',
+      environments: [
+        { id: 'local', name: '本地', envType: 'local', defaultBaseUrl: `http://127.0.0.1:${port}` },
+        { id: 'test', name: '测试', envType: 'test', defaultBaseUrl: 'http://test.example.internal' },
+        { id: 'prod', name: '线上', envType: 'prod', defaultBaseUrl: 'http://prod.example.internal' },
+      ],
+    });
+    assert.equal(pub.hasDefaultAuthorization, true);
+    const rawDisk = fs.readFileSync(path.join(tmpDir, 'api-config.json'), 'utf8');
+    assert.equal(rawDisk.includes('secret-universal-token-abcdef'), false);
+
+    const resolved = resolveTargetRequest({
+      apiConfig: store.getApiConfigWithSecrets(),
+      envId: 'local',
+      urlOrPath: '/ping',
+      method: 'POST',
+      body: '{"hello":"world"}',
+    });
+    const execRes = await executeApiRequest(resolved);
+    assert.equal(execRes.status, 200);
+    assert.equal(execRes.isJson, true);
+    const parsed = JSON.parse(execRes.body);
+    assert.equal(parsed.authMatched, true);
+    assert.equal(parsed.echo.hello, 'world');
+    assert.equal(execRes.request.headers.Authorization.includes('secret-universal-token-abcdef'), false);
+    assert.equal(execRes.request.curl.includes('secret-universal-token-abcdef'), false);
+  } finally {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -71,10 +71,121 @@ interface RecentPage {
   visitedAt: string;
 }
 
+interface ApiEnvironmentPublic {
+  id: string;
+  name: string;
+  envType: string;
+  defaultBaseUrl: string;
+  hasAuthorization: boolean;
+  authorizationPreview?: string;
+  hasCookie: boolean;
+  extraHeaders?: Record<string, string>;
+}
+
+interface ServiceEnvTargetPublic {
+  baseUrl: string;
+  pathPrefix: string;
+  stripPrefixes: string[];
+  hasAuthorization: boolean;
+  authorizationPreview?: string;
+  hasCookie: boolean;
+  extraHeaders?: Record<string, string>;
+}
+
+interface ServiceProfilePublic {
+  id: string;
+  name: string;
+  showdocItemIds: string[];
+  workspaceKeywords: string[];
+  gatewayPrefix: string;
+  envTargets: Record<string, ServiceEnvTargetPublic>;
+}
+
+interface ApiPublicConfig {
+  activeEnvId: string;
+  hasDefaultAuthorization: boolean;
+  defaultAuthorizationPreview?: string;
+  timeoutMs: number;
+  environments: ApiEnvironmentPublic[];
+  serviceProfiles: ServiceProfilePublic[];
+  updatedAt?: string | null;
+  configPath?: string;
+}
+
+interface AgyProject {
+  id: string;
+  name: string;
+  folders: string[];
+}
+
+interface CallableEndpoint {
+  id: string;
+  name: string;
+  controller?: string;
+  methodName?: string;
+  method: string;
+  path: string;
+  rawExampleUrl?: string;
+  queryParams?: Record<string, string>;
+  headers?: Record<string, string>;
+  body?: string;
+  bodyType?: 'json' | 'form' | 'text' | 'none';
+  filePath?: string;
+  relFile?: string;
+  line?: number;
+  repoDir?: string;
+  source?: 'showdoc' | 'java' | 'frontend';
+}
+
+interface ApiHistoryEntry {
+  id: string;
+  timestamp: string;
+  name: string;
+  envId: string;
+  envName: string;
+  envType: string;
+  profileId: string;
+  method: string;
+  urlOrPath: string;
+  finalUrl: string;
+  queryParams?: Record<string, string>;
+  headers?: Record<string, string>;
+  body?: string;
+  bodyType?: 'json' | 'form' | 'text' | 'none';
+  status: number;
+  durationMs: number;
+  ok: boolean;
+}
+
+interface ApiExecResult {
+  ok: boolean;
+  status: number;
+  statusText: string;
+  durationMs: number;
+  sizeBytes: number;
+  truncated: boolean;
+  isJson: boolean;
+  location?: string;
+  hint?: string;
+  responseHeaders: Record<string, string | string[]>;
+  body: string;
+  rawBody: string;
+  request: {
+    method: string;
+    url: string;
+    env: { id: string; name: string; envType: string } | null;
+    profile: { id: string; name: string } | null;
+    authSource: string;
+    headers: Record<string, string>;
+    body: string;
+    curl: string;
+  };
+}
+
 interface PanelState {
   connected: boolean;
   needsAuth: boolean;
-  view: 'docs' | 'settings';
+  view: 'docs' | 'code' | 'runner' | 'settings';
   defaultSiteUrl: string;
   publicConfig: ShowDocPublicConfig;
   preferences?: {
@@ -82,11 +193,15 @@ interface PanelState {
     lastPageId?: string;
     recentPages?: RecentPage[];
   };
+  apiConfig?: ApiPublicConfig;
+  apiHistory?: ApiHistoryEntry[];
+  agyProjects?: AgyProject[];
   viewer: ShowDocViewer | null;
   items: ShowDocItem[];
   selectedItemId: string;
   catalog: ShowDocCatalog | null;
   selectedPage: ShowDocPageDetail | null;
+  parsedPageEndpoints?: CallableEndpoint[];
   keyword: string;
   itemPasswordRequired?: boolean;
   pluginVersion?: string;
@@ -108,7 +223,25 @@ interface PanelState {
   message?: string;
 }
 
-const app = new App({ name: 'ShowDoc Workbench', version: '1.2.0' }, {});
+interface RunnerDraft {
+  name: string;
+  method: string;
+  urlOrPath: string;
+  envId: string;
+  profileId: string;
+  showdocItemId: string;
+  workspacePath: string;
+  queryText: string;
+  headersText: string;
+  bodyText: string;
+  bodyType: 'json' | 'form' | 'text' | 'none';
+  useDefaultAuth: boolean;
+  overrideAuthorization: string;
+  overrideCookie: string;
+  sourceLabel: string;
+}
+
+const app = new App({ name: 'ShowDoc & API Workbench', version: '1.4.0' }, {});
 
 let state: PanelState = {
   connected: false,
@@ -122,11 +255,21 @@ let state: PanelState = {
     hasSecret: false,
     hasSessionCookie: false,
   },
+  apiConfig: {
+    activeEnvId: 'test',
+    hasDefaultAuthorization: false,
+    timeoutMs: 20000,
+    environments: [],
+    serviceProfiles: [],
+  },
+  apiHistory: [],
+  agyProjects: [],
   viewer: null,
   items: [],
   selectedItemId: '',
   catalog: null,
   selectedPage: null,
+  parsedPageEndpoints: [],
   keyword: '',
   error: '',
 };
@@ -136,7 +279,7 @@ let loadingPage = false;
 let toast: { type: 'info' | 'ok' | 'err'; text: string } | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let renderMode: 'rendered' | 'raw' = 'rendered';
-let settingsTab: 'account' | 'cookie' | 'unlock' = 'account';
+let settingsTab: 'api' | 'account' | 'cookie' | 'unlock' = 'api';
 let captchaDataUrl = '';
 let showAccountCaptcha = false;
 let collapsedCats = new Set<string>();
@@ -148,6 +291,63 @@ let checkingUpdate = false;
 let applyingUpdate = false;
 let updateAppliedVersion = '';
 let updateCheckStarted = false;
+
+// --- Code Scanner State ---
+let codeProjectId = '';
+let codeCustomDir = '';
+let codeSourceFilter: 'all' | 'java' | 'frontend' = 'all';
+let codeKeyword = '';
+let codeScanning = false;
+let codeScannedOnce = false;
+let codeEndpoints: CallableEndpoint[] = [];
+let codeTotal = 0;
+let selectedCodeEndpointId = '';
+
+// --- API Runner State ---
+let runner: RunnerDraft = {
+  name: '',
+  method: 'POST',
+  urlOrPath: '',
+  envId: 'test',
+  profileId: '',
+  showdocItemId: '',
+  workspacePath: '',
+  queryText: '',
+  headersText: '',
+  bodyText: '',
+  bodyType: 'json',
+  useDefaultAuth: true,
+  overrideAuthorization: '',
+  overrideCookie: '',
+  sourceLabel: '',
+};
+let runnerReqTab: 'body' | 'query' | 'headers' = 'body';
+let runnerRespTab: 'body' | 'headers' | 'curl' = 'body';
+let runnerSending = false;
+let runnerResult: ApiExecResult | null = null;
+let runnerError = '';
+let runnerDocCandidates: CallableEndpoint[] = [];
+let runnerActiveCandidateIdx = 0;
+
+// --- API Settings Draft ---
+interface EnvDraftRow {
+  id: string;
+  name: string;
+  envType: string;
+  defaultBaseUrl: string;
+  authorization: string;
+  clearAuthorization?: boolean;
+  hasAuthorization: boolean;
+  authorizationPreview?: string;
+  cookie: string;
+  clearCookie?: boolean;
+  hasCookie: boolean;
+}
+let apiEnvDrafts: EnvDraftRow[] = [];
+let apiProfilesJsonDraft = '[]';
+let apiDefaultAuthDraft = '';
+let apiTimeoutDraft = '20000';
+let apiSettingsInitialized = false;
 
 const root = document.getElementById('app')!;
 
@@ -180,6 +380,259 @@ function renderToastOnly() {
   host.innerHTML = `<div class="toast toast-${toast.type}">${esc(toast.text)}</div>`;
 }
 
+function methodBadgeClass(method: string): string {
+  const m = String(method || '').toUpperCase();
+  if (m === 'GET' || m === 'POST' || m === 'PUT' || m === 'PATCH' || m === 'DELETE') {
+    return `m-${m}`;
+  }
+  return 'm-OTHER';
+}
+
+function kvToLines(obj?: Record<string, string>): string {
+  if (!obj || typeof obj !== 'object') return '';
+  return Object.entries(obj)
+    .map(([k, v]) => `${k}=${v ?? ''}`)
+    .join('\n');
+}
+
+function headersToLines(obj?: Record<string, string>): string {
+  if (!obj || typeof obj !== 'object') return '';
+  return Object.entries(obj)
+    .map(([k, v]) => `${k}: ${v ?? ''}`)
+    .join('\n');
+}
+
+function parseKvText(text: string, sep: '=' | ':'): Record<string, string> {
+  const raw = String(text || '').trim();
+  if (!raw) return {};
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const out: Record<string, string> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (k) out[k] = v === null || v === undefined ? '' : String(v);
+        }
+        return out;
+      }
+    } catch {
+      // Fallback to line parsing
+    }
+  }
+  const out: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
+    const idx = trimmed.indexOf(sep);
+    if (idx > 0) {
+      const k = trimmed.slice(0, idx).trim();
+      const v = trimmed.slice(idx + 1).trim();
+      if (k) out[k] = v;
+    }
+  }
+  return out;
+}
+
+function matchProfileInUi(opts: {
+  profileId?: string;
+  showdocItemId?: string;
+  workspacePath?: string;
+  endpointPath?: string;
+}): ServiceProfilePublic | null {
+  const profiles = state.apiConfig?.serviceProfiles || [];
+  if (opts.profileId === '__none__') return null;
+  if (opts.profileId) {
+    const exact = profiles.find((p) => p.id === opts.profileId);
+    if (exact) return exact;
+  }
+  if (opts.showdocItemId) {
+    const byItem = profiles.find((p) => (p.showdocItemIds || []).includes(String(opts.showdocItemId)));
+    if (byItem) return byItem;
+  }
+  if (opts.workspacePath) {
+    const norm = opts.workspacePath.toLowerCase().replace(/\\/g, '/');
+    const byWs = profiles.find((p) => (p.workspaceKeywords || []).some((kw) => kw && norm.includes(kw.toLowerCase())));
+    if (byWs) return byWs;
+  }
+  if (opts.endpointPath) {
+    const clean = opts.endpointPath.trim().toLowerCase();
+    const byPre = profiles.find((p) => {
+      const gp = (p.gatewayPrefix || '').trim().toLowerCase();
+      return gp && (clean.startsWith(`${gp}/`) || clean === gp);
+    });
+    if (byPre) return byPre;
+  }
+  return null;
+}
+
+function computeResolvedPreview(): { url: string; authText: string; envType: string; envName: string; profileName: string } {
+  const cfg = state.apiConfig;
+  const envs = cfg?.environments || [];
+  const env = envs.find((e) => e.id === runner.envId) || envs.find((e) => e.id === cfg?.activeEnvId) || envs[0] || null;
+  const profile = matchProfileInUi({
+    profileId: runner.profileId,
+    showdocItemId: runner.showdocItemId,
+    workspacePath: runner.workspacePath,
+    endpointPath: runner.urlOrPath,
+  });
+  const target = profile?.envTargets?.[env?.id || ''];
+  const rawInput = runner.urlOrPath.trim();
+
+  let url = rawInput || '/';
+  if (!/^https?:\/\//i.test(rawInput)) {
+    const base = (target?.baseUrl || env?.defaultBaseUrl || '').replace(/\/+$/, '');
+    let p = rawInput || '/';
+    if (!p.startsWith('/')) p = `/${p}`;
+    for (const st of target?.stripPrefixes || []) {
+      const norm = st.startsWith('/') ? st : `/${st}`;
+      if (p.toLowerCase().startsWith(`${norm.toLowerCase()}/`)) {
+        p = p.slice(norm.length);
+        break;
+      }
+    }
+    const addPrefix =
+      target && target.pathPrefix !== undefined
+        ? target.pathPrefix
+        : env?.envType !== 'local' && profile?.gatewayPrefix
+        ? profile.gatewayPrefix
+        : '';
+    if (addPrefix) {
+      const norm = addPrefix.startsWith('/') ? addPrefix : `/${addPrefix}`;
+      if (!p.toLowerCase().startsWith(`${norm.toLowerCase()}/`) && p.toLowerCase() !== norm.toLowerCase()) {
+        p = `${norm}${p}`;
+      }
+    }
+    url = base ? `${base}${p}` : `(未配置 Base URL) ${p}`;
+  }
+
+  const qp = parseKvText(runner.queryText, '=');
+  const qs = Object.entries(qp)
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join('&');
+  if (qs) {
+    url += (url.includes('?') ? '&' : '?') + qs;
+  }
+
+  let authText = '不带默认鉴权';
+  if (runner.overrideAuthorization.trim()) {
+    authText = '手动临时覆盖 Token';
+  } else if (runner.useDefaultAuth) {
+    if (target?.hasAuthorization) {
+      authText = `服务独立 Token (${target.authorizationPreview || 'DPAPI'})`;
+    } else if (env?.hasAuthorization) {
+      authText = `环境独立 Token (${env.authorizationPreview || 'DPAPI'})`;
+    } else if (cfg?.hasDefaultAuthorization) {
+      authText = `全局通用 Authorization (${cfg.defaultAuthorizationPreview || 'DPAPI'})`;
+    } else {
+      authText = '⚠ 未配置全局 Token（请先在设置页配置）';
+    }
+  }
+
+  return {
+    url,
+    authText,
+    envType: env?.envType || 'custom',
+    envName: env?.name || runner.envId || '未选环境',
+    profileName: profile?.name || '无路由',
+  };
+}
+
+function updateResolvedPreviewDom() {
+  const el = document.getElementById('runner-resolved-preview');
+  if (!el) return;
+  const p = computeResolvedPreview();
+  el.innerHTML = `
+    <span class="method-tag ${methodBadgeClass(runner.method)}">${esc(runner.method)}</span>
+    <strong>${esc(p.url)}</strong>
+    <span class="pill">路由: ${esc(p.profileName)}</span>
+    <span class="pill">鉴权: ${esc(p.authText)}</span>
+  `;
+}
+
+function syncApiSettingsDraftFromState(force = false) {
+  const cfg = state.apiConfig;
+  if (!cfg) return;
+  if (apiSettingsInitialized && !force) return;
+  apiSettingsInitialized = true;
+  apiTimeoutDraft = String(cfg.timeoutMs || 20000);
+  apiDefaultAuthDraft = '';
+  apiEnvDrafts = (cfg.environments || []).map((e) => ({
+    id: e.id,
+    name: e.name,
+    envType: e.envType || 'custom',
+    defaultBaseUrl: e.defaultBaseUrl || '',
+    authorization: '',
+    hasAuthorization: e.hasAuthorization,
+    authorizationPreview: e.authorizationPreview,
+    cookie: '',
+    hasCookie: e.hasCookie,
+  }));
+  apiProfilesJsonDraft = JSON.stringify(cfg.serviceProfiles || [], null, 2);
+}
+
+function loadEndpointIntoRunner(ep: CallableEndpoint, opts: { showdocItemId?: string; workspacePath?: string; switchToView?: 'runner' | 'code' } = {}) {
+  const matched = matchProfileInUi({
+    showdocItemId: opts.showdocItemId || '',
+    workspacePath: opts.workspacePath || ep.repoDir || '',
+    endpointPath: ep.path,
+  });
+  const activeEnv = runner.envId || state.apiConfig?.activeEnvId || state.apiConfig?.environments?.[0]?.id || 'test';
+  runner = {
+    name: ep.name || `${ep.method} ${ep.path}`,
+    method: (ep.method || 'GET').toUpperCase(),
+    urlOrPath: ep.path || '/',
+    envId: activeEnv,
+    profileId: matched?.id || '',
+    showdocItemId: opts.showdocItemId || '',
+    workspacePath: opts.workspacePath || ep.repoDir || '',
+    queryText: kvToLines(ep.queryParams),
+    headersText: headersToLines(ep.headers),
+    bodyText: ep.body || '',
+    bodyType: ep.body ? (ep.bodyType || 'json') : 'none',
+    useDefaultAuth: true,
+    overrideAuthorization: '',
+    overrideCookie: '',
+    sourceLabel:
+      ep.source === 'showdoc'
+        ? `ShowDoc: ${state.selectedPage?.title || ep.name}`
+        : ep.relFile
+        ? `${ep.relFile}:${ep.line || ''}`
+        : ep.controller || '',
+  };
+  runnerReqTab = runner.bodyText ? 'body' : runner.queryText ? 'query' : runner.method === 'GET' ? 'query' : 'body';
+  runnerResult = null;
+  runnerError = '';
+  if (opts.switchToView) {
+    state.view = opts.switchToView;
+  }
+  render();
+}
+
+function loadHistoryIntoRunner(h: ApiHistoryEntry) {
+  runner = {
+    name: h.name,
+    method: h.method,
+    urlOrPath: h.urlOrPath || h.finalUrl,
+    envId: h.envId || state.apiConfig?.activeEnvId || 'test',
+    profileId: h.profileId || '',
+    showdocItemId: '',
+    workspacePath: '',
+    queryText: kvToLines(h.queryParams),
+    headersText: headersToLines(h.headers),
+    bodyText: h.body || '',
+    bodyType: h.bodyType || (h.body ? 'json' : 'none'),
+    useDefaultAuth: true,
+    overrideAuthorization: '',
+    overrideCookie: '',
+    sourceLabel: `历史记录 · ${h.timestamp.replace('T', ' ').slice(5, 19)}`,
+  };
+  runnerDocCandidates = [];
+  runnerResult = null;
+  runnerError = '';
+  state.view = 'runner';
+  render();
+}
+
 function formatInlineMarkdown(raw: string): string {
   let s = esc(raw);
   s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
@@ -200,7 +653,6 @@ function renderMarkdown(md: string): string {
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code block
     const fence = line.match(/^```([\w-]*)\s*$/);
     if (fence) {
       const lang = fence[1] || '';
@@ -217,20 +669,17 @@ function renderMarkdown(md: string): string {
       continue;
     }
 
-    // Blank line
     if (!line.trim()) {
       i += 1;
       continue;
     }
 
-    // Horizontal rule
     if (/^(-{3,}|\*{3,}|_{3,})\s*$/.test(line.trim())) {
       out.push('<hr class="md-hr" />');
       i += 1;
       continue;
     }
 
-    // Headings
     const heading = line.match(/^(#{1,6})\s+(.+)$/);
     if (heading) {
       const level = heading[1].length;
@@ -239,7 +688,6 @@ function renderMarkdown(md: string): string {
       continue;
     }
 
-    // Table
     if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
       const splitRow = (r: string) =>
         r
@@ -270,7 +718,6 @@ function renderMarkdown(md: string): string {
       continue;
     }
 
-    // Blockquote
     if (line.trim().startsWith('>')) {
       const quoteLines: string[] = [];
       while (i < lines.length && lines[i].trim().startsWith('>')) {
@@ -281,7 +728,6 @@ function renderMarkdown(md: string): string {
       continue;
     }
 
-    // Unordered list
     if (/^\s*[-*+]\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
@@ -292,7 +738,6 @@ function renderMarkdown(md: string): string {
       continue;
     }
 
-    // Ordered list
     if (/^\s*\d+\.\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
@@ -303,7 +748,6 @@ function renderMarkdown(md: string): string {
       continue;
     }
 
-    // Paragraph
     const para: string[] = [];
     while (
       i < lines.length &&
@@ -338,11 +782,11 @@ async function checkPluginUpdate(force = false) {
         const u = state.updateInfo;
         if (u?.hasUpdate) {
           updateDismissed = false;
-          showToast(`发现新版本 v${u.latestVersion}（当前 v${state.pluginVersion || '1.2.0'}）`, 'info');
+          showToast(`发现新版本 v${u.latestVersion}（当前 v${state.pluginVersion || '1.4.0'}）`, 'info');
         } else if (u?.ok === false) {
           showToast(`检查更新失败: ${u.error || '网络异常'}`, 'err');
         } else {
-          showToast(`当前已是最新版本 v${state.pluginVersion || '1.2.0'}`, 'ok');
+          showToast(`当前已是最新版本 v${state.pluginVersion || '1.4.0'}`, 'ok');
         }
       }
     }
@@ -387,7 +831,7 @@ function renderUpdateBanner(): string {
   return `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 14px;background:var(--info-bg);color:var(--info-fg);border-bottom:1px solid var(--bd-1);font-size:12px;">
       <span>
-        🆕 发现新版本 <strong>v${esc(u.latestVersion)}</strong>（当前 v${esc(u.currentVersion || state.pluginVersion || '1.2.0')}）
+        🆕 发现新版本 <strong>v${esc(u.latestVersion)}</strong>（当前 v${esc(u.currentVersion || state.pluginVersion || '1.4.0')}）
         ${u.isGitRepo ? ' · 当前为 Git 源码挂载，请在仓库目录执行 <code>git pull && npm run build</code>' : ''}
       </span>
       <div class="btn-row" style="flex-shrink:0;">
@@ -406,7 +850,20 @@ function applyIncomingState(next: Partial<PanelState> | undefined) {
     ...next,
     publicConfig: next.publicConfig || state.publicConfig,
     items: Array.isArray(next.items) ? next.items : state.items,
+    apiConfig: next.apiConfig || state.apiConfig,
+    apiHistory: Array.isArray(next.apiHistory) ? next.apiHistory : state.apiHistory,
+    agyProjects: Array.isArray(next.agyProjects) ? next.agyProjects : state.agyProjects,
+    parsedPageEndpoints: Array.isArray(next.parsedPageEndpoints) ? next.parsedPageEndpoints : state.parsedPageEndpoints,
   };
+  if (state.apiConfig?.activeEnvId && !runner.envId) {
+    runner.envId = state.apiConfig.activeEnvId;
+  }
+  if (!codeProjectId && (state.agyProjects || []).length > 0) {
+    const firstWithFolders = (state.agyProjects || []).find((p) => p.folders.length > 0);
+    if (firstWithFolders) codeProjectId = firstWithFolders.id;
+  }
+  syncApiSettingsDraftFromState(false);
+
   if (next.message) {
     showToast(next.message, 'ok');
   } else if (next.error && state.view === 'settings') {
@@ -420,7 +877,11 @@ async function callTool(name: string, args: Record<string, unknown> = {}) {
   const res = await app.callServerTool({ name, arguments: args });
   const sc = (res?.structuredContent || {}) as Record<string, unknown>;
   if (res?.isError || sc.ok === false) {
-    const err = new Error(String(sc.error || res?.content?.[0]?.type === 'text' ? (res.content[0] as { text?: string }).text : '调用失败'));
+    const fallbackText =
+      Array.isArray(res?.content) && res.content[0]?.type === 'text'
+        ? (res.content[0] as { text?: string }).text
+        : '调用失败';
+    const err = new Error(String(sc.error || fallbackText || '调用失败'));
     (err as Error & { details?: Record<string, unknown> }).details = sc;
     throw err;
   }
@@ -467,6 +928,7 @@ async function loadPage(pageId: string) {
     const page = sc.page as ShowDocPageDetail | undefined;
     if (page) {
       state.selectedPage = page;
+      state.parsedPageEndpoints = Array.isArray(sc.parsedEndpoints) ? (sc.parsedEndpoints as CallableEndpoint[]) : [];
       state.error = '';
     }
   } catch (err) {
@@ -489,6 +951,115 @@ async function jumpToUrl(urlInput: string) {
     loading = false;
     showToast(err instanceof Error ? err.message : String(err), 'err');
     render();
+  }
+}
+
+async function scanCodeApis() {
+  if (!codeProjectId && !codeCustomDir.trim()) {
+    showToast('请先选择一个 Antigravity 项目或输入本地代码目录', 'err');
+    return;
+  }
+  codeScanning = true;
+  render();
+  try {
+    const sc = await callTool('showdoc_app_scan_code_apis', {
+      agyProjectId: codeProjectId === '__custom__' ? '' : codeProjectId,
+      workspaceDir: codeProjectId === '__custom__' ? codeCustomDir.trim() : '',
+      source: codeSourceFilter,
+      limit: 500,
+    });
+    codeEndpoints = Array.isArray(sc.endpoints) ? (sc.endpoints as CallableEndpoint[]) : [];
+    codeTotal = Number(sc.total || codeEndpoints.length);
+    codeScannedOnce = true;
+    showToast(`扫描完成：共发现 ${codeTotal} 个接口`, 'ok');
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), 'err');
+  } finally {
+    codeScanning = false;
+    render();
+  }
+}
+
+async function executeRunnerRequest() {
+  if (!runner.urlOrPath.trim()) {
+    showToast('请输入请求路径或完整 URL', 'err');
+    return;
+  }
+  runnerSending = true;
+  runnerError = '';
+  render();
+  try {
+    const sc = await callTool('showdoc_app_execute_api', {
+      name: runner.name || `${runner.method} ${runner.urlOrPath}`,
+      urlOrPath: runner.urlOrPath.trim(),
+      method: runner.method,
+      envId: runner.envId,
+      profileId: runner.profileId === '__none__' ? '' : runner.profileId,
+      showdocItemId: runner.profileId === '__none__' ? '' : runner.showdocItemId,
+      workspacePath: runner.profileId === '__none__' ? '' : runner.workspacePath,
+      queryParams: parseKvText(runner.queryText, '='),
+      headers: parseKvText(runner.headersText, ':'),
+      body: runner.bodyText,
+      bodyType: runner.bodyType,
+      useDefaultAuth: runner.useDefaultAuth,
+      overrideAuthorization: runner.overrideAuthorization.trim(),
+      overrideCookie: runner.overrideCookie.trim(),
+    });
+    runnerResult = (sc.result as ApiExecResult) || null;
+    if (Array.isArray(sc.apiHistory)) {
+      state.apiHistory = sc.apiHistory as ApiHistoryEntry[];
+    }
+    runnerRespTab = 'body';
+    if (runnerResult?.hint) {
+      showToast(runnerResult.hint, 'err');
+    } else if (runnerResult) {
+      showToast(`HTTP ${runnerResult.status} · ${runnerResult.durationMs}ms`, runnerResult.ok ? 'ok' : 'err');
+    }
+  } catch (err) {
+    runnerError = err instanceof Error ? err.message : String(err);
+    showToast(runnerError, 'err');
+  } finally {
+    runnerSending = false;
+    render();
+  }
+}
+
+async function saveApiSettings() {
+  let parsedProfiles: unknown[] = [];
+  try {
+    const parsed = JSON.parse(apiProfilesJsonDraft.trim() || '[]');
+    if (!Array.isArray(parsed)) throw new Error('服务路由配置必须是 JSON 数组');
+    parsedProfiles = parsed;
+  } catch (err) {
+    showToast(`服务路由 JSON 格式错误: ${err instanceof Error ? err.message : String(err)}`, 'err');
+    return;
+  }
+
+  try {
+    const sc = await callTool('showdoc_app_save_api_config', {
+      activeEnvId: runner.envId || state.apiConfig?.activeEnvId || 'test',
+      defaultAuthorization: apiDefaultAuthDraft.trim() || undefined,
+      timeoutMs: Number(apiTimeoutDraft || 20000),
+      environments: apiEnvDrafts.map((e) => ({
+        id: e.id.trim(),
+        name: e.name.trim() || e.id.trim(),
+        envType: e.envType,
+        defaultBaseUrl: e.defaultBaseUrl.trim(),
+        authorization: e.authorization.trim() || undefined,
+        clearAuthorization: e.clearAuthorization || false,
+        cookie: e.cookie.trim() || undefined,
+        clearCookie: e.clearCookie || false,
+      })),
+      serviceProfiles: parsedProfiles,
+    });
+    if (sc.apiConfig) {
+      state.apiConfig = sc.apiConfig as ApiPublicConfig;
+      syncApiSettingsDraftFromState(true);
+    }
+    showToast(String(sc.message || 'API 多环境配置已加密保存'), 'ok');
+    render();
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), 'err');
   }
 }
 
@@ -520,6 +1091,30 @@ async function citePageToModel() {
     ],
   });
   showToast(`已将《${page.title}》附加到下一条对话上下文`, 'ok');
+}
+
+async function citeApiResultToModel() {
+  if (!runnerResult || !canUpdateContext) return;
+  const r = runnerResult;
+  const text = [
+    `接口调用结果：[${r.status}] ${r.request.method} ${r.request.url} (${r.durationMs}ms)`,
+    `环境: ${r.request.env?.name || '-'} | 路由: ${r.request.profile?.name || '-'} | 鉴权: ${r.request.authSource}`,
+    r.request.body ? `\n请求体:\n\`\`\`json\n${r.request.body}\n\`\`\`` : '',
+    `\n响应体:\n\`\`\`${r.isJson ? 'json' : 'text'}\n${r.body.slice(0, 6000)}\n\`\`\``,
+  ]
+    .filter(Boolean)
+    .join('\n');
+  await app.updateModelContext({
+    content: [
+      {
+        type: 'text',
+        text,
+        // @ts-expect-error Antigravity UI label extension
+        _meta: { 'com.google.antigravity/ui': { label: `API ${r.status}: ${r.request.method} ${runner.urlOrPath}` } },
+      },
+    ],
+  });
+  showToast('已将接口请求与响应附加到下一条对话上下文', 'ok');
 }
 
 async function sendPageToChat() {
@@ -590,6 +1185,7 @@ function renderDocsView(): string {
     .join('');
 
   const page = state.selectedPage;
+  const parsedEps = state.parsedPageEndpoints || [];
 
   return `
     <div class="docs-layout">
@@ -652,9 +1248,11 @@ function renderDocsView(): string {
                     <span class="pill">页面 #${esc(page.pageId)}</span>
                     ${page.author ? `<span>作者：${esc(page.author)}</span>` : ''}
                     ${page.updatedAt ? `<span>更新：${esc(page.updatedAt)}</span>` : ''}
+                    ${parsedEps.length ? `<span class="pill">已识别 ${parsedEps.length} 个接口</span>` : ''}
                   </div>
                 </div>
                 <div class="doc-actions">
+                  <button type="button" class="btn btn-accent-run" id="btn-try-doc-api" title="自动解析当前文档中的接口路径与参数示例并一键调用">⚡ 一键调用${parsedEps.length > 1 ? ` (${parsedEps.length})` : ''}</button>
                   ${canUpdateContext ? '<button type="button" class="btn btn-primary" id="btn-cite-doc">引用到对话</button>' : ''}
                   ${canMessage ? '<button type="button" class="btn btn-secondary" id="btn-send-doc">发给助手</button>' : ''}
                   <button type="button" class="btn btn-secondary" id="btn-toggle-mode">${renderMode === 'rendered' ? '原文' : '渲染'}</button>
@@ -680,6 +1278,368 @@ function renderDocsView(): string {
   `;
 }
 
+function renderRunnerPane(showBackToDoc = false): string {
+  const cfg = state.apiConfig;
+  const envs = cfg?.environments || [];
+  const profiles = cfg?.serviceProfiles || [];
+  const preview = computeResolvedPreview();
+
+  const statusClass =
+    runnerResult && runnerResult.status >= 200 && runnerResult.status < 300
+      ? 'status-ok'
+      : runnerResult && runnerResult.status >= 300 && runnerResult.status < 400
+      ? 'status-warn'
+      : 'toast-err';
+
+  return `
+    <div class="runner-pane">
+      <div class="env-bar">
+        ${showBackToDoc && state.selectedPage ? '<button type="button" class="btn btn-sm btn-secondary" id="btn-back-doc">← 返回文档</button>' : ''}
+        <span style="font-size:11.5px;font-weight:700;color:var(--fg-2);">环境:</span>
+        ${envs
+          .map(
+            (e) =>
+              `<button type="button" class="env-pill env-${esc(e.envType)} ${runner.envId === e.id ? 'active' : ''}" data-pick-env="${esc(e.id)}" title="${esc(e.defaultBaseUrl || '按服务路由决定地址')}">${esc(e.name)}</button>`
+          )
+          .join('')}
+        <select id="runner-profile-select" class="input" style="height:26px;font-size:11.5px;max-width:170px;" title="服务路由（决定本地端口/网关前缀与专属Token）">
+          <option value="" ${runner.profileId === '' ? 'selected' : ''}>路由: 自动匹配</option>
+          ${profiles
+            .map((p) => `<option value="${esc(p.id)}" ${runner.profileId === p.id ? 'selected' : ''}>路由: ${esc(p.name)}</option>`)
+            .join('')}
+          <option value="__none__" ${runner.profileId === '__none__' ? 'selected' : ''}>路由: 不使用</option>
+        </select>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-go-api-settings" style="margin-left:auto;">⚙ 配置环境/Token</button>
+      </div>
+
+      <div class="runner-scroll">
+        ${
+          runnerDocCandidates.length > 1
+            ? `<div class="ep-switcher">
+                <strong>文档包含 ${runnerDocCandidates.length} 个接口：</strong>
+                ${runnerDocCandidates
+                  .map(
+                    (ep, idx) =>
+                      `<button type="button" class="btn btn-sm ${idx === runnerActiveCandidateIdx ? 'btn-primary' : 'btn-secondary'}" data-doc-ep-idx="${idx}">${esc(ep.method)} ${esc(ep.path)}</button>`
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
+
+        ${
+          runner.sourceLabel
+            ? `<div class="doc-meta" style="margin-top:0;">
+                <span class="pill">${esc(runner.name || '当前请求')}</span>
+                <span>来源：${esc(runner.sourceLabel)}</span>
+              </div>`
+            : ''
+        }
+
+        <div class="url-bar">
+          <select id="runner-method" class="input">
+            ${['GET', 'POST', 'PUT', 'DELETE', 'PATCH']
+              .map((m) => `<option value="${m}" ${runner.method === m ? 'selected' : ''}>${m}</option>`)
+              .join('')}
+          </select>
+          <input id="runner-path" class="input" type="text" value="${esc(runner.urlOrPath)}" placeholder="输入相对路径（如 /api/common/xxx）或完整 http(s):// URL..." />
+          <button type="button" class="btn btn-accent-run" id="btn-send-api" ${runnerSending ? 'disabled' : ''}>${runnerSending ? '请求中...' : '▶ 发送'}</button>
+        </div>
+
+        <div id="runner-resolved-preview" class="resolved-preview">
+          <span class="method-tag ${methodBadgeClass(runner.method)}">${esc(runner.method)}</span>
+          <strong>${esc(preview.url)}</strong>
+          <span class="pill">路由: ${esc(preview.profileName)}</span>
+          <span class="pill">鉴权: ${esc(preview.authText)}</span>
+        </div>
+
+        <div class="row-inline" style="flex-wrap:wrap;gap:10px;">
+          <label class="row-inline" style="cursor:pointer;font-size:12px;">
+            <input type="checkbox" id="runner-use-auth" ${runner.useDefaultAuth ? 'checked' : ''} />
+            自动注入 DPAPI 加密 Authorization
+          </label>
+          <input id="runner-override-auth" class="input mono" style="flex:1;min-width:190px;height:26px;font-size:11.5px;" type="password" value="${esc(runner.overrideAuthorization)}" placeholder="临时覆盖 Authorization（留空使用已配置环境/全局 Token）" />
+        </div>
+
+        <div>
+          <div class="subtabs" style="padding-bottom:6px;margin-bottom:6px;">
+            <button type="button" class="subtab ${runnerReqTab === 'body' ? 'active' : ''}" data-req-tab="body">Body</button>
+            <button type="button" class="subtab ${runnerReqTab === 'query' ? 'active' : ''}" data-req-tab="query">Query Params</button>
+            <button type="button" class="subtab ${runnerReqTab === 'headers' ? 'active' : ''}" data-req-tab="headers">Headers</button>
+            ${
+              runnerReqTab === 'body'
+                ? `<select id="runner-body-type" class="input" style="height:26px;margin-left:auto;font-size:11.5px;">
+                    <option value="json" ${runner.bodyType === 'json' ? 'selected' : ''}>JSON</option>
+                    <option value="form" ${runner.bodyType === 'form' ? 'selected' : ''}>Form URL-Encoded</option>
+                    <option value="text" ${runner.bodyType === 'text' ? 'selected' : ''}>Plain Text</option>
+                    <option value="none" ${runner.bodyType === 'none' ? 'selected' : ''}>无 Body</option>
+                  </select>`
+                : ''
+            }
+          </div>
+
+          ${
+            runnerReqTab === 'body'
+              ? `<textarea id="runner-body" class="input textarea mono" rows="7" placeholder='{"key": "value"}'>${esc(runner.bodyText)}</textarea>`
+              : runnerReqTab === 'query'
+              ? `<textarea id="runner-query" class="input textarea mono" rows="5" placeholder="每行一条 key=value，例如：\nplatform=AMAZON\npageNo=1">${esc(runner.queryText)}</textarea>`
+              : `<textarea id="runner-headers" class="input textarea mono" rows="5" placeholder="每行一条 Header: Value（Authorization 已自动注入，无需重复填写）">${esc(runner.headersText)}</textarea>`
+          }
+        </div>
+
+        ${runnerError ? `<div class="error-box" style="max-width:none;">${esc(runnerError)}</div>` : ''}
+
+        ${
+          runnerResult
+            ? `
+              <div class="resp-box">
+                <div class="resp-head">
+                  <div class="row-inline" style="flex-wrap:wrap;">
+                    <span class="status-badge ${statusClass}">HTTP ${esc(runnerResult.status)} ${esc(runnerResult.statusText)}</span>
+                    <span class="pill">${esc(runnerResult.durationMs)} ms</span>
+                    <span class="pill">${esc(runnerResult.sizeBytes)} B</span>
+                    <span class="pill">${esc(runnerResult.request.env?.name || '')}</span>
+                  </div>
+                  <div class="row-inline" style="flex-wrap:wrap;">
+                    <button type="button" class="btn btn-sm ${runnerRespTab === 'body' ? 'btn-primary' : 'btn-secondary'}" data-resp-tab="body">响应体</button>
+                    <button type="button" class="btn btn-sm ${runnerRespTab === 'headers' ? 'btn-primary' : 'btn-secondary'}" data-resp-tab="headers">响应头</button>
+                    <button type="button" class="btn btn-sm ${runnerRespTab === 'curl' ? 'btn-primary' : 'btn-secondary'}" data-resp-tab="curl">cURL</button>
+                    <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-resp">复制</button>
+                    ${canUpdateContext ? '<button type="button" class="btn btn-sm btn-primary" id="btn-cite-resp">引用到对话</button>' : ''}
+                  </div>
+                </div>
+                ${runnerResult.hint ? `<div class="hint-warn" style="margin:8px 10px 0;">⚠ ${esc(runnerResult.hint)}</div>` : ''}
+                <pre class="resp-pre"><code>${esc(
+                  runnerRespTab === 'headers'
+                    ? JSON.stringify(runnerResult.responseHeaders, null, 2)
+                    : runnerRespTab === 'curl'
+                    ? runnerResult.request.curl
+                    : runnerResult.body
+                )}</code></pre>
+              </div>
+            `
+            : ''
+        }
+      </div>
+    </div>
+  `;
+}
+
+function renderCodeApisView(): string {
+  const projects = state.agyProjects || [];
+  const kw = codeKeyword.trim().toLowerCase();
+  const tokens = kw ? kw.split(/\s+/).filter(Boolean) : [];
+  const filtered = codeEndpoints.filter((ep) => {
+    if (codeSourceFilter !== 'all' && ep.source !== codeSourceFilter) return false;
+    if (!tokens.length) return true;
+    const hay = `${ep.method} ${ep.path} ${ep.controller || ''} ${ep.methodName || ''} ${ep.name} ${ep.relFile || ''}`.toLowerCase();
+    return tokens.every((t) => hay.includes(t));
+  });
+
+  // Group by controller
+  const groups = new Map<string, CallableEndpoint[]>();
+  for (const ep of filtered.slice(0, 260)) {
+    const g = ep.controller || '其他接口';
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g)!.push(ep);
+  }
+
+  return `
+    <div class="runner-layout">
+      <aside class="sidebar">
+        <div class="sidebar-controls">
+          <div class="row-inline">
+            <select id="code-project-select" class="input select-grow" aria-label="选择本地代码项目">
+              <option value="">-- 选择 Antigravity 已导入项目 --</option>
+              ${projects
+                .map(
+                  (p) =>
+                    `<option value="${esc(p.id)}" ${codeProjectId === p.id ? 'selected' : ''}>${esc(p.name)} (${p.folders.length} 目录)</option>`
+                )
+                .join('')}
+              <option value="__custom__" ${codeProjectId === '__custom__' ? 'selected' : ''}>+ 自定义本地目录路径...</option>
+            </select>
+            <button type="button" class="btn btn-primary" id="btn-scan-code" ${codeScanning ? 'disabled' : ''}>${codeScanning ? '扫描中' : '扫描'}</button>
+          </div>
+          ${
+            codeProjectId === '__custom__'
+              ? `<input id="code-custom-dir" class="input mono" type="text" value="${esc(codeCustomDir)}" placeholder="输入项目根目录路径..." />`
+              : ''
+          }
+          <div class="row-inline">
+            <input id="code-filter-input" class="input select-grow" type="search" value="${esc(codeKeyword)}" placeholder="过滤路径 / Controller / 注释..." />
+            <select id="code-source-filter" class="input" style="width:74px;">
+              <option value="all" ${codeSourceFilter === 'all' ? 'selected' : ''}>全部</option>
+              <option value="java" ${codeSourceFilter === 'java' ? 'selected' : ''}>Java</option>
+              <option value="frontend" ${codeSourceFilter === 'frontend' ? 'selected' : ''}>前端</option>
+            </select>
+          </div>
+          <div class="muted" style="font-size:11px;">
+            ${codeScanning ? '正在解析 Controller 与 DTO 字段...' : `已匹配 ${filtered.length} / ${codeTotal} 个代码接口（点击即载入右侧调试）`}
+          </div>
+        </div>
+
+        <div class="tree-scroll">
+          ${
+            filtered.length === 0
+              ? `<div class="empty-tree">${codeScannedOnce ? '没有匹配的代码接口' : '点击上方「扫描」自动提取本地项目 Spring Controller 与前端 API 接口'}</div>`
+              : Array.from(groups.entries())
+                  .map(
+                    ([ctrl, eps]) => `
+                      <div class="ctrl-group-title">${esc(ctrl)} (${eps.length})</div>
+                      ${eps
+                        .map(
+                          (ep) => `
+                            <button type="button" class="code-ep-item ${selectedCodeEndpointId === ep.id ? 'active' : ''}" data-pick-code-ep="${esc(ep.id)}" title="${esc(ep.name)} · ${esc(ep.relFile || '')}:${esc(ep.line || '')}">
+                              <div class="code-ep-top">
+                                <span class="method-tag ${methodBadgeClass(ep.method)}">${esc(ep.method)}</span>
+                                <span class="code-ep-path">${esc(ep.path)}</span>
+                              </div>
+                              <div class="code-ep-sub">${esc(ep.name)}</div>
+                            </button>
+                          `
+                        )
+                        .join('')}
+                    `
+                  )
+                  .join('')
+          }
+        </div>
+      </aside>
+      ${renderRunnerPane(false)}
+    </div>
+  `;
+}
+
+function renderRunnerView(): string {
+  const history = state.apiHistory || [];
+  return `
+    <div class="runner-layout">
+      <aside class="sidebar">
+        <div class="sidebar-controls">
+          <div class="row-inline" style="justify-content:space-between;">
+            <strong style="font-size:12.5px;">最近调用历史 (${history.length})</strong>
+            <div class="row-inline">
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-new-req">空白</button>
+              ${history.length ? '<button type="button" class="btn btn-sm btn-danger" id="btn-clear-history">清空</button>' : ''}
+            </div>
+          </div>
+        </div>
+        <div class="tree-scroll">
+          ${
+            history.length === 0
+              ? '<div class="empty-tree">暂无调用记录。<br/>可从「接口文档」点击 <b>⚡ 一键调用</b>，或从「代码接口」扫描点选。</div>'
+              : history
+                  .map(
+                    (h) => `
+                      <button type="button" class="code-ep-item" data-replay-history="${esc(h.id)}" title="${esc(h.finalUrl)}">
+                        <div class="code-ep-top">
+                          <span class="method-tag ${methodBadgeClass(h.method)}">${esc(h.method)}</span>
+                          <span class="code-ep-path">${esc(h.urlOrPath || h.finalUrl)}</span>
+                        </div>
+                        <div class="code-ep-sub">[${esc(h.envName || h.envId)}] HTTP ${esc(h.status)} · ${esc(h.durationMs)}ms</div>
+                      </button>
+                    `
+                  )
+                  .join('')
+          }
+        </div>
+      </aside>
+      ${renderRunnerPane(true)}
+    </div>
+  `;
+}
+
+function renderApiSettingsSection(): string {
+  const apiCfg = state.apiConfig;
+  return `
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h3>全局通用 Authorization 与多环境配置</h3>
+          <p class="muted">支持配置本地、测试、线上等多种环境（所有环境均支持全方法调试）。所有 Token 与 Cookie 均经 Windows DPAPI 本地加密保存，绝不回显明文或写入仓库。</p>
+        </div>
+        <span class="status-badge ${apiCfg?.hasDefaultAuthorization ? 'status-ok' : 'status-warn'}">
+          ${apiCfg?.hasDefaultAuthorization ? `通用 Token 已加密 (${esc(apiCfg.defaultAuthorizationPreview || 'DPAPI')})` : '未配置通用 Token'}
+        </span>
+      </div>
+
+      <div class="grid-2">
+        <div class="form-field" style="margin-bottom:0;">
+          <label for="api-default-auth">全局通用 Authorization ${apiCfg?.hasDefaultAuthorization ? '<span class="muted">（留空保持当前已加密 Token）</span>' : ''}</label>
+          <input id="api-default-auth" class="input mono" type="password" value="${esc(apiDefaultAuthDraft)}" placeholder="${apiCfg?.hasDefaultAuthorization ? '留空保持不变，输入新值则覆盖' : '输入通用 Authorization 值'}" />
+        </div>
+        <div class="form-field" style="margin-bottom:0;">
+          <label for="api-timeout-ms">默认请求超时 (ms)</label>
+          <input id="api-timeout-ms" class="input mono" type="number" value="${esc(apiTimeoutDraft)}" placeholder="20000" />
+        </div>
+      </div>
+
+      <div class="card-head" style="margin-top:4px;">
+        <h4 style="margin:0;font-size:13px;">环境列表（本地 / 测试 / 线上 / 自定义）</h4>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-add-env">+ 新增环境</button>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        ${apiEnvDrafts
+          .map(
+            (e, idx) => `
+              <div class="env-card">
+                <div class="row-inline" style="justify-content:space-between;">
+                  <div class="row-inline">
+                    <span class="env-pill active env-${esc(e.envType)}" style="cursor:default;">${esc(e.envType.toUpperCase())}</span>
+                    <strong class="mono">${esc(e.id || 'new')}</strong>
+                  </div>
+                  ${apiEnvDrafts.length > 1 ? `<button type="button" class="btn btn-sm btn-danger" data-del-env="${idx}">删除</button>` : ''}
+                </div>
+                <div class="grid-2">
+                  <div class="form-field" style="margin-bottom:0;">
+                    <label>环境 ID</label>
+                    <input class="input mono" data-env-field="id" data-env-idx="${idx}" value="${esc(e.id)}" placeholder="local / test / prod" />
+                  </div>
+                  <div class="form-field" style="margin-bottom:0;">
+                    <label>显示名称</label>
+                    <input class="input" data-env-field="name" data-env-idx="${idx}" value="${esc(e.name)}" placeholder="测试 (Test)" />
+                  </div>
+                  <div class="form-field" style="margin-bottom:0;">
+                    <label>环境类型</label>
+                    <select class="input" data-env-field="envType" data-env-idx="${idx}">
+                      ${['local', 'test', 'pre', 'prod', 'custom']
+                        .map((t) => `<option value="${t}" ${e.envType === t ? 'selected' : ''}>${t}</option>`)
+                        .join('')}
+                    </select>
+                  </div>
+                  <div class="form-field" style="margin-bottom:0;">
+                    <label>默认 Base URL（网关/服务地址）</label>
+                    <input class="input mono" data-env-field="defaultBaseUrl" data-env-idx="${idx}" value="${esc(e.defaultBaseUrl)}" placeholder="http://127.0.0.1:8080" />
+                  </div>
+                  <div class="form-field" style="margin-bottom:0;">
+                    <label>该环境独立 Token ${e.hasAuthorization ? `<span class="muted">(${esc(e.authorizationPreview || '已保存')})</span>` : '<span class="muted">(留空继承全局)</span>'}</label>
+                    <input class="input mono" type="password" data-env-field="authorization" data-env-idx="${idx}" value="${esc(e.authorization)}" placeholder="留空继承全局或保持现状" />
+                  </div>
+                  <div class="form-field" style="margin-bottom:0;">
+                    <label>该环境 Cookie ${e.hasCookie ? '<span class="muted">(已加密保存)</span>' : '<span class="muted">(可选)</span>'}</label>
+                    <input class="input mono" type="password" data-env-field="cookie" data-env-idx="${idx}" value="${esc(e.cookie)}" placeholder="留空保持现状" />
+                  </div>
+                </div>
+              </div>
+            `
+          )
+          .join('')}
+      </div>
+
+      <div class="form-field" style="margin-bottom:0;">
+        <label for="api-profiles-json">服务路由规则（JSON，用于按项目/ShowDoc ID 自动映射本地端口、测试/线上网关前缀与服务专属 Token）</label>
+        <textarea id="api-profiles-json" class="input textarea mono" rows="8">${esc(apiProfilesJsonDraft)}</textarea>
+      </div>
+
+      <div class="btn-row">
+        <button type="button" class="btn btn-primary" id="btn-save-api-config">加密保存多环境与鉴权配置</button>
+      </div>
+    </section>
+  `;
+}
+
 function renderSettingsView(): string {
   const cfg = state.publicConfig;
   const connectedBadge = state.connected
@@ -691,109 +1651,116 @@ function renderSettingsView(): string {
       <section class="card">
         <div class="card-head">
           <div>
-            <h3>当前 ShowDoc 连接状态</h3>
-            <p class="muted">凭据与会话通过 Windows DPAPI (CurrentUser) 加密保存在本地插件目录，不会暴露给对话上下文或代码仓库。</p>
+            <h3>ShowDoc 与 API 调试中心状态</h3>
+            <p class="muted">凭据、会话与接口 Authorization 均通过 Windows DPAPI (CurrentUser) 加密保存在本地插件目录，不会暴露给对话上下文或代码仓库。</p>
           </div>
           ${connectedBadge}
         </div>
         <div class="kv-grid">
-          <div><span class="kv-k">站点地址</span><span class="kv-v">${esc(cfg.siteUrl || state.defaultSiteUrl)}</span></div>
-          <div><span class="kv-k">授权方式</span><span class="kv-v">${esc(cfg.authType || '未配置')}</span></div>
+          <div><span class="kv-k">ShowDoc 站点</span><span class="kv-v">${esc(cfg.siteUrl || state.defaultSiteUrl || '未配置')}</span></div>
           <div><span class="kv-k">登录账号</span><span class="kv-v">${esc(state.viewer?.name ? `${state.viewer.name} (${state.viewer.username})` : cfg.username || '—')}</span></div>
-          <div><span class="kv-k">更新时间</span><span class="kv-v">${esc(cfg.updatedAt ? cfg.updatedAt.replace('T', ' ').slice(0, 19) : '—')}</span></div>
+          <div><span class="kv-k">通用 Authorization</span><span class="kv-v">${esc(state.apiConfig?.hasDefaultAuthorization ? `已加密 (${state.apiConfig.defaultAuthorizationPreview})` : '未配置')}</span></div>
+          <div><span class="kv-k">已配置环境数</span><span class="kv-v">${esc((state.apiConfig?.environments || []).map((e) => e.name).join(' / ') || '0')}</span></div>
         </div>
         <div class="btn-row">
           <button type="button" class="btn btn-secondary" id="btn-test-conn">刷新并测试连接</button>
-          <button type="button" class="btn btn-secondary" id="btn-check-update" ${checkingUpdate ? 'disabled' : ''}>${checkingUpdate ? '检查中...' : `检查更新 (v${esc(state.pluginVersion || '1.2.0')})`}</button>
+          <button type="button" class="btn btn-secondary" id="btn-check-update" ${checkingUpdate ? 'disabled' : ''}>${checkingUpdate ? '检查中...' : `检查更新 (v${esc(state.pluginVersion || '1.4.0')})`}</button>
           ${state.updateInfo?.hasUpdate && !state.updateInfo.isGitRepo && state.updateInfo.downloadUrl ? `<button type="button" class="btn btn-primary" id="btn-settings-apply-update" ${applyingUpdate ? 'disabled' : ''}>${applyingUpdate ? '更新中...' : `更新到 v${esc(state.updateInfo.latestVersion)}`}</button>` : ''}
           ${
             cfg.hasSecret || cfg.hasSessionCookie
-              ? '<button type="button" class="btn btn-danger" id="btn-logout">清除本地授权</button>'
+              ? '<button type="button" class="btn btn-danger" id="btn-logout">清除 ShowDoc 授权</button>'
               : ''
           }
         </div>
       </section>
 
-      <section class="card">
-        <div class="subtabs">
-          <button type="button" class="subtab ${settingsTab === 'account' ? 'active' : ''}" data-settings-tab="account">账号密码登录（推荐）</button>
-          <button type="button" class="subtab ${settingsTab === 'unlock' ? 'active' : ''}" data-settings-tab="unlock">项目密码解锁</button>
-          <button type="button" class="subtab ${settingsTab === 'cookie' ? 'active' : ''}" data-settings-tab="cookie">浏览器 Cookie 授权</button>
-        </div>
+      <div class="subtabs">
+        <button type="button" class="subtab ${settingsTab === 'api' ? 'active' : ''}" data-settings-tab="api">⚡ API 多环境与 Token</button>
+        <button type="button" class="subtab ${settingsTab === 'account' ? 'active' : ''}" data-settings-tab="account">ShowDoc 账号登录</button>
+        <button type="button" class="subtab ${settingsTab === 'unlock' ? 'active' : ''}" data-settings-tab="unlock">项目密码解锁</button>
+        <button type="button" class="subtab ${settingsTab === 'cookie' ? 'active' : ''}" data-settings-tab="cookie">ShowDoc Cookie</button>
+      </div>
 
-        <div class="form-field">
-          <label for="cfg-site-url">ShowDoc 地址</label>
-          <input id="cfg-site-url" class="input" type="url" value="${esc(cfg.siteUrl || state.defaultSiteUrl)}" placeholder="https://showdoc.example.com" />
-        </div>
+      ${
+        settingsTab === 'api'
+          ? renderApiSettingsSection()
+          : `
+            <section class="card">
+              <div class="form-field">
+                <label for="cfg-site-url">ShowDoc 地址</label>
+                <input id="cfg-site-url" class="input" type="url" value="${esc(cfg.siteUrl || state.defaultSiteUrl)}" placeholder="https://showdoc.example.com" />
+              </div>
 
-        ${
-          settingsTab === 'account'
-            ? `
-              <form id="form-account-auth">
-                <div class="form-field">
-                  <label for="cfg-username">用户名</label>
-                  <input id="cfg-username" class="input" type="text" value="${esc(cfg.username || '')}" placeholder="输入 ShowDoc 用户名" autocomplete="username" />
-                </div>
-                <div class="form-field">
-                  <label for="cfg-password">密码 ${cfg.authType === 'account' && cfg.hasSecret ? '<span class="muted">（留空则沿用已加密保存的密码）</span>' : ''}</label>
-                  <input id="cfg-password" class="input" type="password" placeholder="${cfg.authType === 'account' && cfg.hasSecret ? '留空保持当前密码' : '输入 ShowDoc 密码'}" autocomplete="current-password" />
-                </div>
-                ${
-                  showAccountCaptcha
-                    ? `<div class="form-field">
-                        <label for="cfg-login-vcode">验证码</label>
+              ${
+                settingsTab === 'account'
+                  ? `
+                    <form id="form-account-auth">
+                      <div class="form-field">
+                        <label for="cfg-username">用户名</label>
+                        <input id="cfg-username" class="input" type="text" value="${esc(cfg.username || '')}" placeholder="输入 ShowDoc 用户名" autocomplete="username" />
+                      </div>
+                      <div class="form-field">
+                        <label for="cfg-password">密码 ${cfg.authType === 'account' && cfg.hasSecret ? '<span class="muted">（留空则沿用已加密保存的密码）</span>' : ''}</label>
+                        <input id="cfg-password" class="input" type="password" placeholder="${cfg.authType === 'account' && cfg.hasSecret ? '留空保持当前密码' : '输入 ShowDoc 密码'}" autocomplete="current-password" />
+                      </div>
+                      ${
+                        showAccountCaptcha
+                          ? `<div class="form-field">
+                              <label for="cfg-login-vcode">验证码</label>
+                              <div class="row-inline">
+                                <input id="cfg-login-vcode" class="input" type="text" placeholder="输入右侧图形验证码" />
+                                ${captchaDataUrl ? `<img src="${captchaDataUrl}" class="captcha-img" alt="验证码" id="img-captcha" title="点击刷新" />` : ''}
+                                <button type="button" class="btn btn-secondary" id="btn-refresh-captcha">刷新验证码</button>
+                              </div>
+                            </div>`
+                          : ''
+                      }
+                      <div class="btn-row">
+                        <button type="submit" class="btn btn-primary">登录并加密保存</button>
+                      </div>
+                    </form>
+                  `
+                  : settingsTab === 'unlock'
+                  ? `
+                    <form id="form-item-unlock">
+                      <p class="muted">适用于需要单独输入「项目访问密码 + 验证码」的私有 ShowDoc 项目。</p>
+                      <div class="form-field">
+                        <label for="cfg-unlock-item">项目 ID</label>
+                        <input id="cfg-unlock-item" class="input" type="text" value="${esc(state.selectedItemId || '')}" placeholder="例如 1" />
+                      </div>
+                      <div class="form-field">
+                        <label for="cfg-unlock-pwd">项目访问密码</label>
+                        <input id="cfg-unlock-pwd" class="input" type="password" placeholder="输入项目访问密码" />
+                      </div>
+                      <div class="form-field">
+                        <label for="cfg-unlock-vcode">验证码</label>
                         <div class="row-inline">
-                          <input id="cfg-login-vcode" class="input" type="text" placeholder="输入右侧图形验证码" />
+                          <input id="cfg-unlock-vcode" class="input" type="text" placeholder="输入验证码" />
                           ${captchaDataUrl ? `<img src="${captchaDataUrl}" class="captcha-img" alt="验证码" id="img-captcha" title="点击刷新" />` : ''}
-                          <button type="button" class="btn btn-secondary" id="btn-refresh-captcha">刷新验证码</button>
+                          <button type="button" class="btn btn-secondary" id="btn-refresh-captcha">${captchaDataUrl ? '换一张' : '获取验证码'}</button>
                         </div>
-                      </div>`
-                    : ''
-                }
-                <div class="btn-row">
-                  <button type="submit" class="btn btn-primary">登录并加密保存</button>
-                </div>
-              </form>
-            `
-            : settingsTab === 'unlock'
-            ? `
-              <form id="form-item-unlock">
-                <p class="muted">适用于需要单独输入「项目访问密码 + 验证码」的私有 ShowDoc 项目。</p>
-                <div class="form-field">
-                  <label for="cfg-unlock-item">项目 ID</label>
-                  <input id="cfg-unlock-item" class="input" type="text" value="${esc(state.selectedItemId || '')}" placeholder="例如 1" />
-                </div>
-                <div class="form-field">
-                  <label for="cfg-unlock-pwd">项目访问密码</label>
-                  <input id="cfg-unlock-pwd" class="input" type="password" placeholder="输入项目访问密码" />
-                </div>
-                <div class="form-field">
-                  <label for="cfg-unlock-vcode">验证码</label>
-                  <div class="row-inline">
-                    <input id="cfg-unlock-vcode" class="input" type="text" placeholder="输入验证码" />
-                    ${captchaDataUrl ? `<img src="${captchaDataUrl}" class="captcha-img" alt="验证码" id="img-captcha" title="点击刷新" />` : ''}
-                    <button type="button" class="btn btn-secondary" id="btn-refresh-captcha">${captchaDataUrl ? '换一张' : '获取验证码'}</button>
-                  </div>
-                </div>
-                <div class="btn-row">
-                  <button type="submit" class="btn btn-primary">验证并保存项目会话</button>
-                </div>
-              </form>
-            `
-            : `
-              <form id="form-cookie-auth">
-                <p class="muted">从浏览器 DevTools 的请求头中复制 <code>Cookie</code>（如 <code>PHPSESSID=...; cookie_token=...</code>），保存后将使用 DPAPI 加密。</p>
-                <div class="form-field">
-                  <label for="cfg-cookie">Cookie 字符串</label>
-                  <textarea id="cfg-cookie" class="input textarea" rows="3" placeholder="PHPSESSID=...; cookie_token=..."></textarea>
-                </div>
-                <div class="btn-row">
-                  <button type="submit" class="btn btn-primary">加密保存 Cookie</button>
-                </div>
-              </form>
-            `
-        }
-      </section>
+                      </div>
+                      <div class="btn-row">
+                        <button type="submit" class="btn btn-primary">验证并保存项目会话</button>
+                      </div>
+                    </form>
+                  `
+                  : `
+                    <form id="form-cookie-auth">
+                      <p class="muted">从浏览器 DevTools 的请求头中复制 <code>Cookie</code>（如 <code>PHPSESSID=...; cookie_token=...</code>），保存后将使用 DPAPI 加密。</p>
+                      <div class="form-field">
+                        <label for="cfg-cookie">Cookie 字符串</label>
+                        <textarea id="cfg-cookie" class="input textarea" rows="3" placeholder="PHPSESSID=...; cookie_token=..."></textarea>
+                      </div>
+                      <div class="btn-row">
+                        <button type="submit" class="btn btn-primary">加密保存 Cookie</button>
+                      </div>
+                    </form>
+                  `
+              }
+            </section>
+          `
+      }
     </div>
   `;
 }
@@ -810,20 +1777,30 @@ function render() {
         </div>
 
         <form id="quick-jump-form" class="jump-form">
-          <input id="quick-jump-input" class="input jump-input" type="text" placeholder="粘贴 ShowDoc 链接或 pageId（如 100）回车直达..." />
+          <input id="quick-jump-input" class="input jump-input" type="text" placeholder="粘贴 ShowDoc 链接或 pageId 回车直达..." />
           <button type="submit" class="btn btn-secondary">打开</button>
         </form>
 
         <nav class="nav-tabs">
           <button type="button" class="nav-tab ${state.view === 'docs' ? 'active' : ''}" data-view="docs">接口文档</button>
-          <button type="button" class="nav-tab ${state.view === 'settings' ? 'active' : ''}" data-view="settings">授权设置</button>
+          <button type="button" class="nav-tab ${state.view === 'code' ? 'active' : ''}" data-view="code">代码接口</button>
+          <button type="button" class="nav-tab ${state.view === 'runner' ? 'active' : ''}" data-view="runner">⚡ 调试台</button>
+          <button type="button" class="nav-tab ${state.view === 'settings' ? 'active' : ''}" data-view="settings">设置与环境</button>
         </nav>
       </header>
       ${renderUpdateBanner()}
       <div id="toast-slot"></div>
 
       <div class="main-body">
-        ${state.view === 'settings' ? renderSettingsView() : renderDocsView()}
+        ${
+          state.view === 'settings'
+            ? renderSettingsView()
+            : state.view === 'code'
+            ? renderCodeApisView()
+            : state.view === 'runner'
+            ? renderRunnerView()
+            : renderDocsView()
+        }
       </div>
     </div>
   `;
@@ -835,8 +1812,15 @@ function bindEvents() {
   // Top view switch
   root.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.view = btn.dataset.view === 'settings' ? 'settings' : 'docs';
+      const target = btn.dataset.view as PanelState['view'];
+      state.view = target || 'docs';
+      if (state.view === 'settings') {
+        syncApiSettingsDraftFromState(false);
+      }
       render();
+      if (state.view === 'code' && !codeScannedOnce && codeProjectId) {
+        scanCodeApis();
+      }
     });
   });
 
@@ -862,7 +1846,6 @@ function bindEvents() {
     bootstrap({ view: 'docs', itemId: state.selectedItemId, pageId: state.selectedPage?.pageId || '' });
   });
 
-  // Catalog search
   const searchForm = document.getElementById('catalog-search-form') as HTMLFormElement | null;
   searchForm?.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -872,7 +1855,6 @@ function bindEvents() {
     }
   });
 
-  // Tree toggles & page clicks
   root.querySelectorAll<HTMLButtonElement>('[data-toggle-cat]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const key = btn.dataset.toggleCat!;
@@ -889,7 +1871,6 @@ function bindEvents() {
     });
   });
 
-  // Go unlock button
   document.getElementById('btn-go-unlock')?.addEventListener('click', () => {
     state.view = 'settings';
     settingsTab = 'unlock';
@@ -898,6 +1879,22 @@ function bindEvents() {
   });
 
   // Doc actions
+  document.getElementById('btn-try-doc-api')?.addEventListener('click', () => {
+    const eps = state.parsedPageEndpoints || [];
+    if (eps.length > 0) {
+      runnerDocCandidates = eps;
+      runnerActiveCandidateIdx = 0;
+      loadEndpointIntoRunner(eps[0], { showdocItemId: state.selectedPage?.itemId || state.selectedItemId, switchToView: 'runner' });
+    } else {
+      runnerDocCandidates = [];
+      runner.showdocItemId = state.selectedPage?.itemId || state.selectedItemId;
+      runner.sourceLabel = `ShowDoc: ${state.selectedPage?.title || ''}`;
+      state.view = 'runner';
+      showToast('未能自动提取文档中的路径，已打开调试台，请手动填写路径', 'info');
+      render();
+    }
+  });
+
   document.getElementById('btn-cite-doc')?.addEventListener('click', () => {
     citePageToModel().catch((err) => showToast(err instanceof Error ? err.message : String(err), 'err'));
   });
@@ -919,24 +1916,189 @@ function bindEvents() {
   });
   document.getElementById('btn-open-ext')?.addEventListener('click', (e) => {
     const url = (e.currentTarget as HTMLElement).dataset.url;
-    if (url && canOpenLinks) {
-      app.openLink({ url }).catch(() => {});
-    }
+    if (url && canOpenLinks) app.openLink({ url }).catch(() => {});
   });
   root.querySelectorAll<HTMLAnchorElement>('[data-ext-link]').forEach((a) => {
     a.addEventListener('click', (e) => {
       e.preventDefault();
       const url = a.dataset.extLink;
-      if (url && canOpenLinks) {
-        app.openLink({ url }).catch(() => {});
+      if (url && canOpenLinks) app.openLink({ url }).catch(() => {});
+    });
+  });
+
+  // --- Code APIs view bindings ---
+  document.getElementById('code-project-select')?.addEventListener('change', (e) => {
+    codeProjectId = (e.currentTarget as HTMLSelectElement).value;
+    render();
+    if (codeProjectId && codeProjectId !== '__custom__') {
+      scanCodeApis();
+    }
+  });
+  document.getElementById('code-custom-dir')?.addEventListener('input', (e) => {
+    codeCustomDir = (e.currentTarget as HTMLInputElement).value;
+  });
+  document.getElementById('btn-scan-code')?.addEventListener('click', () => scanCodeApis());
+  document.getElementById('code-filter-input')?.addEventListener('input', (e) => {
+    codeKeyword = (e.currentTarget as HTMLInputElement).value;
+    const pos = (e.currentTarget as HTMLInputElement).selectionStart || codeKeyword.length;
+    render();
+    const inp = document.getElementById('code-filter-input') as HTMLInputElement | null;
+    if (inp) {
+      inp.focus();
+      inp.setSelectionRange(pos, pos);
+    }
+  });
+  document.getElementById('code-source-filter')?.addEventListener('change', (e) => {
+    codeSourceFilter = (e.currentTarget as HTMLSelectElement).value as 'all' | 'java' | 'frontend';
+    render();
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-pick-code-ep]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.pickCodeEp!;
+      const ep = codeEndpoints.find((x) => x.id === id);
+      if (ep) {
+        selectedCodeEndpointId = ep.id;
+        runnerDocCandidates = [];
+        loadEndpointIntoRunner(ep, { workspacePath: ep.repoDir || '' });
       }
     });
   });
 
-  // Settings tabs
+  // --- Runner view bindings ---
+  document.getElementById('btn-back-doc')?.addEventListener('click', () => {
+    state.view = 'docs';
+    render();
+  });
+  document.getElementById('btn-go-api-settings')?.addEventListener('click', () => {
+    state.view = 'settings';
+    settingsTab = 'api';
+    syncApiSettingsDraftFromState(false);
+    render();
+  });
+  document.getElementById('btn-new-req')?.addEventListener('click', () => {
+    runnerDocCandidates = [];
+    runner = {
+      ...runner,
+      name: '',
+      method: 'POST',
+      urlOrPath: '',
+      queryText: '',
+      headersText: '',
+      bodyText: '',
+      bodyType: 'json',
+      sourceLabel: '',
+    };
+    runnerResult = null;
+    runnerError = '';
+    render();
+  });
+  document.getElementById('btn-clear-history')?.addEventListener('click', async () => {
+    try {
+      const sc = await callTool('showdoc_app_clear_api_history', {});
+      state.apiHistory = Array.isArray(sc.apiHistory) ? (sc.apiHistory as ApiHistoryEntry[]) : [];
+      showToast('已清空历史记录', 'ok');
+      render();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    }
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-replay-history]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const h = (state.apiHistory || []).find((x) => x.id === btn.dataset.replayHistory);
+      if (h) loadHistoryIntoRunner(h);
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-doc-ep-idx]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.docEpIdx || 0);
+      if (runnerDocCandidates[idx]) {
+        runnerActiveCandidateIdx = idx;
+        loadEndpointIntoRunner(runnerDocCandidates[idx], { showdocItemId: runner.showdocItemId });
+      }
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-pick-env]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      runner.envId = btn.dataset.pickEnv!;
+      render();
+    });
+  });
+  document.getElementById('runner-profile-select')?.addEventListener('change', (e) => {
+    runner.profileId = (e.currentTarget as HTMLSelectElement).value;
+    updateResolvedPreviewDom();
+  });
+  document.getElementById('runner-method')?.addEventListener('change', (e) => {
+    runner.method = (e.currentTarget as HTMLSelectElement).value;
+    updateResolvedPreviewDom();
+  });
+  document.getElementById('runner-path')?.addEventListener('input', (e) => {
+    runner.urlOrPath = (e.currentTarget as HTMLInputElement).value;
+    updateResolvedPreviewDom();
+  });
+  document.getElementById('runner-path')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      executeRunnerRequest();
+    }
+  });
+  document.getElementById('runner-use-auth')?.addEventListener('change', (e) => {
+    runner.useDefaultAuth = (e.currentTarget as HTMLInputElement).checked;
+    updateResolvedPreviewDom();
+  });
+  document.getElementById('runner-override-auth')?.addEventListener('input', (e) => {
+    runner.overrideAuthorization = (e.currentTarget as HTMLInputElement).value;
+    updateResolvedPreviewDom();
+  });
+  document.getElementById('runner-body-type')?.addEventListener('change', (e) => {
+    runner.bodyType = (e.currentTarget as HTMLSelectElement).value as RunnerDraft['bodyType'];
+  });
+  document.getElementById('runner-body')?.addEventListener('input', (e) => {
+    runner.bodyText = (e.currentTarget as HTMLTextAreaElement).value;
+  });
+  document.getElementById('runner-query')?.addEventListener('input', (e) => {
+    runner.queryText = (e.currentTarget as HTMLTextAreaElement).value;
+    updateResolvedPreviewDom();
+  });
+  document.getElementById('runner-headers')?.addEventListener('input', (e) => {
+    runner.headersText = (e.currentTarget as HTMLTextAreaElement).value;
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-req-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      runnerReqTab = btn.dataset.reqTab as 'body' | 'query' | 'headers';
+      render();
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-resp-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      runnerRespTab = btn.dataset.respTab as 'body' | 'headers' | 'curl';
+      render();
+    });
+  });
+  document.getElementById('btn-send-api')?.addEventListener('click', () => executeRunnerRequest());
+  document.getElementById('btn-copy-resp')?.addEventListener('click', async () => {
+    if (!runnerResult) return;
+    const content =
+      runnerRespTab === 'headers'
+        ? JSON.stringify(runnerResult.responseHeaders, null, 2)
+        : runnerRespTab === 'curl'
+        ? runnerResult.request.curl
+        : runnerResult.body;
+    try {
+      await navigator.clipboard.writeText(content);
+      showToast(runnerRespTab === 'curl' ? '已复制安全脱敏 cURL' : '已复制响应内容', 'ok');
+    } catch {
+      showToast('复制失败，请手动选中复制', 'err');
+    }
+  });
+  document.getElementById('btn-cite-resp')?.addEventListener('click', () => {
+    citeApiResultToModel().catch((err) => showToast(err instanceof Error ? err.message : String(err), 'err'));
+  });
+
+  // --- Settings tabs & API multi-env config ---
   root.querySelectorAll<HTMLButtonElement>('[data-settings-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      settingsTab = btn.dataset.settingsTab as 'account' | 'cookie' | 'unlock';
+      settingsTab = btn.dataset.settingsTab as 'api' | 'account' | 'cookie' | 'unlock';
+      if (settingsTab === 'api') syncApiSettingsDraftFromState(false);
       render();
       if (settingsTab === 'unlock' && !captchaDataUrl) {
         refreshCaptcha();
@@ -944,6 +2106,50 @@ function bindEvents() {
     });
   });
 
+  document.getElementById('api-default-auth')?.addEventListener('input', (e) => {
+    apiDefaultAuthDraft = (e.currentTarget as HTMLInputElement).value;
+  });
+  document.getElementById('api-timeout-ms')?.addEventListener('input', (e) => {
+    apiTimeoutDraft = (e.currentTarget as HTMLInputElement).value;
+  });
+  document.getElementById('api-profiles-json')?.addEventListener('input', (e) => {
+    apiProfilesJsonDraft = (e.currentTarget as HTMLTextAreaElement).value;
+  });
+  root.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-env-field]').forEach((el) => {
+    const evt = el.tagName === 'SELECT' ? 'change' : 'input';
+    el.addEventListener(evt, () => {
+      const idx = Number(el.dataset.envIdx || 0);
+      const field = el.dataset.envField as keyof EnvDraftRow;
+      if (apiEnvDrafts[idx]) {
+        (apiEnvDrafts[idx] as unknown as Record<string, unknown>)[field] = el.value;
+      }
+    });
+  });
+  document.getElementById('btn-add-env')?.addEventListener('click', () => {
+    apiEnvDrafts.push({
+      id: `env_${apiEnvDrafts.length + 1}`,
+      name: '自定义环境',
+      envType: 'custom',
+      defaultBaseUrl: '',
+      authorization: '',
+      hasAuthorization: false,
+      cookie: '',
+      hasCookie: false,
+    });
+    render();
+  });
+  root.querySelectorAll<HTMLButtonElement>('[data-del-env]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.delEnv || -1);
+      if (idx >= 0 && apiEnvDrafts.length > 1) {
+        apiEnvDrafts.splice(idx, 1);
+        render();
+      }
+    });
+  });
+  document.getElementById('btn-save-api-config')?.addEventListener('click', () => saveApiSettings());
+
+  // Existing ShowDoc settings bindings
   document.getElementById('btn-test-conn')?.addEventListener('click', () => {
     bootstrap({ view: 'settings' });
   });
@@ -957,11 +2163,8 @@ function bindEvents() {
   });
   document.getElementById('btn-open-release')?.addEventListener('click', (e) => {
     const url = (e.currentTarget as HTMLElement).dataset.releaseUrl;
-    if (url && canOpenLinks) {
-      app.openLink({ url }).catch(() => {});
-    } else if (url) {
-      window.open(url, '_blank');
-    }
+    if (url && canOpenLinks) app.openLink({ url }).catch(() => {});
+    else if (url) window.open(url, '_blank');
   });
 
   document.getElementById('btn-logout')?.addEventListener('click', async () => {
@@ -973,14 +2176,9 @@ function bindEvents() {
     }
   });
 
-  document.getElementById('btn-refresh-captcha')?.addEventListener('click', () => {
-    refreshCaptcha();
-  });
-  document.getElementById('img-captcha')?.addEventListener('click', () => {
-    refreshCaptcha();
-  });
+  document.getElementById('btn-refresh-captcha')?.addEventListener('click', () => refreshCaptcha());
+  document.getElementById('img-captcha')?.addEventListener('click', () => refreshCaptcha());
 
-  // Account login submit
   const accountForm = document.getElementById('form-account-auth') as HTMLFormElement | null;
   accountForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -989,13 +2187,7 @@ function bindEvents() {
     const password = (document.getElementById('cfg-password') as HTMLInputElement | null)?.value || '';
     const vCode = (document.getElementById('cfg-login-vcode') as HTMLInputElement | null)?.value.trim() || '';
     try {
-      const sc = await callTool('showdoc_app_save_auth', {
-        siteUrl,
-        authType: 'account',
-        username,
-        password,
-        vCode,
-      });
+      const sc = await callTool('showdoc_app_save_auth', { siteUrl, authType: 'account', username, password, vCode });
       showAccountCaptcha = false;
       captchaDataUrl = '';
       applyIncomingState(sc as unknown as PanelState);
@@ -1009,25 +2201,19 @@ function bindEvents() {
     }
   });
 
-  // Cookie auth submit
   const cookieForm = document.getElementById('form-cookie-auth') as HTMLFormElement | null;
   cookieForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const siteUrl = (document.getElementById('cfg-site-url') as HTMLInputElement | null)?.value.trim() || state.defaultSiteUrl;
     const cookie = (document.getElementById('cfg-cookie') as HTMLTextAreaElement | null)?.value.trim() || '';
     try {
-      const sc = await callTool('showdoc_app_save_auth', {
-        siteUrl,
-        authType: 'cookie',
-        cookie,
-      });
+      const sc = await callTool('showdoc_app_save_auth', { siteUrl, authType: 'cookie', cookie });
       applyIncomingState(sc as unknown as PanelState);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'err');
     }
   });
 
-  // Unlock project password submit
   const unlockForm = document.getElementById('form-item-unlock') as HTMLFormElement | null;
   unlockForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -1036,12 +2222,7 @@ function bindEvents() {
     const password = (document.getElementById('cfg-unlock-pwd') as HTMLInputElement | null)?.value || '';
     const vCode = (document.getElementById('cfg-unlock-vcode') as HTMLInputElement | null)?.value.trim() || '';
     try {
-      const sc = await callTool('showdoc_app_unlock_item', {
-        siteUrl,
-        itemId,
-        password,
-        vCode,
-      });
+      const sc = await callTool('showdoc_app_unlock_item', { siteUrl, itemId, password, vCode });
       captchaDataUrl = '';
       applyIncomingState(sc as unknown as PanelState);
     } catch (err) {
@@ -1083,7 +2264,6 @@ async function init() {
   canUpdateContext = Boolean(caps?.updateModelContext);
   canOpenLinks = Boolean(caps?.openLinks);
   applyTheme(app.getHostContext() as { theme?: string; styles?: { variables?: Record<string, string> } });
-  // If no tool result arrived within a short tick (e.g. reopened frame), bootstrap directly.
   setTimeout(() => {
     if (loading) {
       bootstrap({});

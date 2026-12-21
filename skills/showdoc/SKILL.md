@@ -1,7 +1,7 @@
 ---
 name: showdoc
 description: >-
-  Read, browse, and publish ShowDoc API documentation through the ShowDoc MCP server and interactive side-pane/global Workbench UI with Windows DPAPI-encrypted auth: fetch Markdown pages by URL or pageId, browse project catalogs, search docs, create or update Markdown API docs, and manage account/Cookie/project-password authorization.
+  Read, publish, and one-click invoke ShowDoc & local IDE code APIs through the ShowDoc MCP server and Workbench UI with Windows DPAPI-encrypted auth and multi-environment presets (local/test/prod).
 ---
 
 # ShowDoc Plugin Skill
@@ -15,6 +15,9 @@ Use the `showdoc` MCP server tools whenever the user shares a ShowDoc URL (such 
 - `showdoc_get_catalog`: Fetch the directory tree (`catId` + `path`) and flattened page list for a project (`itemId` or URL, optional `keyword`).
 - `showdoc_search`: Search pages within a project by `keyword`.
 - `showdoc_save_page` (lazy tool): Create or update a Markdown API documentation page in ShowDoc (`itemIdOrUrl`, optional `pageId`, `title`, `content`, optional `catId` or `catPath` such as `"系统对接 / 产品系统对接"`). Only invoke when the user explicitly requests publishing or updating a ShowDoc page; inspect `showdoc_get_catalog` (and `showdoc_get_page` of a sibling/existing doc) first to match the project's Markdown template and directory structure.
+- `showdoc_list_api_envs` (lazy tool): List configured multi-environment API presets (`local`, `test`, `prod`, custom), service routing profiles, and Antigravity projects (tokens masked).
+- `showdoc_scan_code_apis` (lazy tool): Scan local Spring MVC Controllers (with automatic `@RequestBody` DTO JSON skeleton generation) and frontend `src/api` files to list callable endpoints.
+- `showdoc_call_api` (lazy tool): Invoke an HTTP API directly by `urlOrPath` or `showdocPageId` against `local`/`test`/`prod` using DPAPI-encrypted `Authorization` headers (never prints raw tokens).
 - `showdoc_list_items`: List all accessible ShowDoc projects for the signed-in account.
 - `showdoc_open_panel`: Open the interactive **ShowDoc** Workbench UI in the side pane (`aux_pane`), left sidebar (`global`), or inline. Supports optional `{ view: "docs" | "settings", url, itemId, pageId, keyword }`.
 
